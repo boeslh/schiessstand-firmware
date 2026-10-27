@@ -1,13 +1,31 @@
 /*
  * ============================================================================
  *  Elektronischer Schießstand – ESP32 Firmware
+ *  Rev 4.19.0 – Platinenlayout 1.0 / Frontplatte:
+ *              - ALLE Pins stehen jetzt je Platinenlayout an EINER Stelle in
+ *                include/board_layout.h (Auswahl BOARD_LAYOUT dort oder per
+ *                -DBOARD_LAYOUT=... in platformio.ini). Layout 0.9 = bisherige
+ *                Belegung, Layout 1.0 (Default) = neue Platine:
+ *                AIR0..AIR5 = GPIO 14/25/26/4/27/13, Piezo 34, Frontplatte 35.
+ *                Reihenfolge/Geometrie der Mics unveraendert.
+ *              - NEU Frontplatte (FRONT_PIN): ein Ausloesen wird als gueltiger
+ *                Schuss an der festen Position x=110 mm, y=-110 mm (rechts
+ *                unten) gemeldet, "shot" mit "front":1, clean=1, hits=0.
+ *                Hat Vorrang vor den Mics (Sperrzeit DEBOUNCE ab der Front-
+ *                Flanke, ein offenes Sammelfenster wird verworfen). Kein
+ *                Papiervorschub, nicht in CAL START.
+ *              - TESTMODE/LEVELMODE zeigen die Frontplatte mit an
+ *                (LEVELMODE-Zeichen 8), STATUS traegt "board".
+ * ============================================================================
+ *
  *  Rev 4.18.0 – NEU SET LEVELMODE=0|1: Einstellhilfe fuer die Komparator-
  *              Referenzspannungen. Je Sensor-Ausloesung wird nur die
  *              Sensornummer als einzelnes Zeichen OHNE Zeilenumbruch auf
- *              Serial ausgegeben (Piezo = 0, AIR0..AIR5 = 1..6), Sperrzeit
+ *              Serial ausgegeben (AIR0..AIR5 = 0..5, Piezo = 7), Sperrzeit
  *              je Sensor = SET DEBOUNCE. Schuss-Auswertung ruht solange
  *              (wie TESTMODE, schliessen sich gegenseitig aus), nicht
- *              persistent, keine Ausgabe auf TCP.
+ *              persistent, keine Ausgabe auf TCP. Beim Einschalten einmalig
+ *              eine Legende (Nummer -> Mikrofonposition) auf Serial.
  * ============================================================================
  *
  *  Rev 4.17.0 – NEU Zonen-Kalibrierung (nur ALGO=CLASSIC, Default aus):
@@ -1099,7 +1117,8 @@
                                     // im ESP32-Arduino-Core bereits enthalten,
                                     // Hardware-SHA-Beschleunigung -> vernachlaessigbare
                                     // Rechenlast, KEIN TLS-Handshake pro Verbindung
-#include "shot_locator.h"          // SET ALGO=RIM (siehe Rev-4.11.0-Hinweis oben) -
+#include "board_layout.h"          // Pinbelegung je Platinenlayout (Rev 4.19.0)
+#include "shot_locator.h"         // SET ALGO=RIM (siehe Rev-4.11.0-Hinweis oben) -
                                     // portabler Loeser, identisch auf ESP32 und PC
                                     // (test/sim/host_sim.cpp), kein Arduino-Include
 #include "driver/mcpwm_cap.h"      // SET CAPTURE=MCPWM (Rev 4.13.0) - Hardware-
@@ -1110,7 +1129,7 @@
 // Konstanten & Werks-Defaults (greifen nur bei leerem NVS)
 // ---------------------------------------------------------------------------
 
-#define FW_VERSION   "4.18.0"
+#define FW_VERSION   "4.19.0"
 #define SERIAL_BAUD  115200
 #define NVS_NS       "schiessstd"     // NVS-Namespace
 
@@ -1162,21 +1181,26 @@
 // Umverkabelung CAL RESET + neue CAL START-Serie empfohlen, da die alten
 // OFS4/OFS5-Werte ggf. einen Teil der jetzt entfallenen Bank-Verzoegerung
 // mit einkalibriert hatten.
-static const uint8_t AIR_PINS[NUM_AIR] = {25, 26, 27, 14, 4, 13};
+// Rev 4.19.0: ALLE Pins (Mics, Piezo, Frontplatte, Papiervorschub, Licht,
+// DHT, MCPWM-Sync) stehen je Platinenlayout in include/board_layout.h.
+static const uint8_t AIR_PINS[NUM_AIR] = BOARD_AIR_PINS;
 
-// Optionales Piezo-Kontaktmikrofon (Koerperschall) auf der Stahlplatte,
-// dient als Trigger-Bestaetigung gegen verfrueh durch den Muendungsknall
-// geoeffnete Sammelfenster (siehe SET PIEZO, Rev-4.3-Hinweis oben).
-// GPIO34 hat KEINEN internen Pull-Up/Down (ESP32 GPIO 34-39) - das
-// Piezo-Modul muss push-pull treiben (uebliche LM393-Komparator-Module tun das).
-#define PIEZO_PIN  34
-
-// SET CAPTURE=MCPWM (Rev 4.13.0, siehe airCaptureInit()): Hilfspin, ueber den
-// beim Boot EIN Sync-Impuls beide MCPWM-Capture-Timer (Gruppe 0: AIR0-2,
-// Gruppe 1: AIR3-5) gleichzeitig nullt. Wird als Ausgang getrieben und per
-// GPIO-Matrix intern in beide Gruppen zurueckgelesen - MUSS UNBESCHALTET
-// bleiben. GPIO23: kein Strapping-Pin, sonst in dieser Firmware ungenutzt.
-#define MCPWM_SYNC_PIN  23
+// Optionales Piezo-Kontaktmikrofon (Koerperschall) auf der Stahlplatte
+// (PIEZO_PIN), dient als Trigger-Bestaetigung gegen verfrueh durch den
+// Muendungsknall geoeffnete Sammelfenster (siehe SET PIEZO, Rev-4.3-Hinweis
+// oben). GPIO34-39 haben KEINEN internen Pull-Up/Down - das Piezo-Modul muss
+// push-pull treiben (uebliche LM393-Komparator-Module tun das).
+//
+// Frontplatte (FRONT_PIN, Rev 4.19.0, ab Layout 1.0): trifft der Schuetze
+// die Scheibe nicht, sondern die Frontplatte, wird ein gueltiger Schuss an
+// der festen Position FRONT_HIT_X_UM/FRONT_HIT_Y_UM gemeldet ("front":1),
+// siehe frontISR()/processFrontHit().
+//
+// SET CAPTURE=MCPWM (Rev 4.13.0, siehe airCaptureInit()): MCPWM_SYNC_PIN ist
+// ein Hilfspin, ueber den beim Boot EIN Sync-Impuls beide MCPWM-Capture-Timer
+// (Gruppe 0: AIR0-2, Gruppe 1: AIR3-5) gleichzeitig nullt. Wird als Ausgang
+// getrieben und per GPIO-Matrix intern in beide Gruppen zurueckgelesen -
+// MUSS UNBESCHALTET bleiben.
 
 // Papiervorschub (NEMA17-Schrittmotor, 1,8 Grad/Schritt = 200 Vollschritte/
 // Umdrehung, ueber TMC2209-Treiberboard, per MS1/MS2 im Werkszustand auf
@@ -1192,17 +1216,13 @@ static const uint8_t AIR_PINS[NUM_AIR] = {25, 26, 27, 14, 4, 13};
 // STEP-Signal ungeeignet - siehe Rev-Historie oben - daher auf GPIO21 verlegt.
 // STEP/EN waren zwischenzeitlich versehentlich auf GPIO19/21 getauscht (siehe
 // Rev 4.10.2) - zurueckgetauscht auf die urspruengliche Belegung: STEP=21,
-// EN=19.)
-#define PAPER_STEP_PIN     21
-#define PAPER_DIR_PIN      18
-#define PAPER_EN_PIN       19
+// EN=19.) Pins PAPER_STEP_PIN/PAPER_DIR_PIN/PAPER_EN_PIN: board_layout.h.
 // 2 Positionen eines Kippschalters (kein Mittel-Aus) fuer den manuellen
 // Dauerbetrieb beim Einfaedeln der Rolle - je Pin gegen GND schaltend,
 // daher INPUT_PULLUP (aktiv = LOW). Liegt an KEINEM oder (sollte normalerweise
 // nicht vorkommen) an BEIDEN Pins ein Signal an, wird sicherheitshalber
 // gestoppt statt eine Richtung zu vermuten, siehe servicePaperStepper().
-#define PAPER_SW_FWD_PIN   16
-#define PAPER_SW_REV_PIN   17
+// Pins PAPER_SW_FWD_PIN/PAPER_SW_REV_PIN: board_layout.h.
 // Entprellzeit fuer die beiden Kippschalter-Eingaenge: ein einzelner kurzer
 // Stoerimpuls (z.B. Schaltrauschen vom Schrittmotortreiber, das ueber
 // gemeinsame Masse/Kabelfuehrung einkoppelt) wuerde sonst als "losgelassen"
@@ -1221,8 +1241,8 @@ static const uint8_t AIR_PINS[NUM_AIR] = {25, 26, 27, 14, 4, 13};
 // LED LIGHT_BLINK_DELAY_MS nach dem Abschalten einmal fuer LIGHT_BLINK_
 // DURATION_MS kurz auf, sofern zu dem Zeitpunkt eine WLAN-Verbindung steht -
 // danach bleibt sie endgueltig aus, bis tcp.connected() wieder true wird.
-#define LIGHT_PIN               22
-#define LIGHT_GRACE_MS          10000
+// Pin LIGHT_PIN: board_layout.h.
+#define LIGHT_GRACE_MS         10000
 #define LIGHT_BLINK_DELAY_MS    1000
 #define LIGHT_BLINK_DURATION_MS 1000
 
@@ -1857,13 +1877,19 @@ static float              rimMaxDistMm  = 320.0f; // siehe updateRimMaxDist()
 static bool testMode = false;
 // SET LEVELMODE=1 (Rev 4.18.0): Einstellhilfe fuer die Komparator-
 // Referenzspannungen - je Ausloesung nur die Sensornummer als einzelnes
-// Zeichen auf Serial, OHNE Zeilenumbruch (Piezo = 0, AIR0..AIR5 = 1..6).
-// Nutzt dieselbe Erfassung wie der Testmodus (testModeHit()), Sperrzeit je
-// Sensor aber SET DEBOUNCE statt SET TESTCOOLDOWN. Schliesst TESTMODE aus,
-// nicht persistent.
+// Zeichen auf Serial, OHNE Zeilenumbruch (AIR0..AIR5 = 0..5, Piezo = 7,
+// Frontplatte = 8). Nutzt dieselbe Erfassung wie der Testmodus
+// (testModeHit()), Sperrzeit je Sensor aber SET DEBOUNCE statt SET
+// TESTCOOLDOWN. Schliesst TESTMODE aus, nicht persistent.
 static bool levelMode = false;
-static volatile bool     testFired[NUM_AIR + 1]   = {false};  // Index NUM_AIR = Piezo
-static volatile uint64_t testLastFireUs[NUM_AIR + 1] = {0};
+#define LEVEL_PIEZO_CHAR '7'   // Ausgabe-Zeichen des Piezo im LEVELMODE
+#define LEVEL_FRONT_CHAR '8'   // Ausgabe-Zeichen der Frontplatte im LEVELMODE
+// Index in testFired/testLastFireUs/TEST_SENSOR_NAMES: 0..NUM_AIR-1 = Mics
+#define TEST_IDX_PIEZO  NUM_AIR
+#define TEST_IDX_FRONT  (NUM_AIR + 1)   // Rev 4.19.0, nur mit FRONT_PIN >= 0
+#define TEST_SENSORS    (NUM_AIR + 2)
+static volatile bool     testFired[TEST_SENSORS]      = {false};
+static volatile uint64_t testLastFireUs[TEST_SENSORS] = {0};
 static uint64_t testLastActivityUs = 0;   // fuer 5s-Trennlinie, nur in loop()
 static bool     testSeparatorShown = false; // nur 1x Trennlinie je Stille-Periode
 static uint64_t testSeriesStartUs  = 0;   // Zeitpunkt des 1. Sensors nach der
@@ -1872,10 +1898,10 @@ static bool     testSeriesActive   = false;
 // Alle frueheren Hardware-Diagnose-Verkabelungstausche (Rev 4.4.6-4.4.9,
 // 4.8.1, siehe Header-Kommentar ganz oben) sind zurueckgebaut - Namen
 // entsprechen wieder 1:1 der Normalverkabelung (AIR_PINS[]/MIC_X/MIC_Y).
-static const char *TEST_SENSOR_NAMES[NUM_AIR + 1] = {
+static const char *TEST_SENSOR_NAMES[TEST_SENSORS] = {
     "AIR0 links-unten", "AIR1 rechts-unten", "AIR2 links-oben",
     "AIR3 rechts-oben",  "AIR4 links-mitte",  "AIR5 rechts-mitte",
-    "PIEZO stahlplatte",
+    "PIEZO stahlplatte", "FRONT frontplatte",
 };
 
 // Gemeinsame Testmodus-Behandlung fuer Luft-Mics und Piezo: Cooldown pruefen/
@@ -2280,7 +2306,7 @@ void IRAM_ATTR piezoISR()
 {
     const uint32_t cc = esp_cpu_get_cycle_count();   // ZUERST, siehe airISR()
     const uint64_t nowUs = (uint64_t)esp_timer_get_time();
-    if (testMode || levelMode) { testModeHit(NUM_AIR, nowUs); return; }
+    if (testMode || levelMode) { testModeHit(TEST_IDX_PIEZO, nowUs); return; }
 
     if (cfg.algoMode == ALGO_RIM) {
         // Ringpuffer-Pfad: das Piezo ist hier der ALLEINIGE Trigger (siehe
@@ -2308,6 +2334,24 @@ void IRAM_ATTR piezoISR()
     if (piezoSeen) return;
     piezoCC   = cc;
     piezoSeen = true;
+}
+
+// Frontplatte (Rev 4.19.0, FRONT_PIN, ab Layout 1.0): Treffer neben der
+// Scheibe. Hat Vorrang vor den Mikrofonen, die den Aufprall ebenfalls hoeren:
+// die sofort gesetzte Sperrzeit (SET DEBOUNCE) blockiert alle weiteren Mic-
+// und Piezo-Flanken, ein bereits offenes Sammelfenster verwirft
+// processFrontHit() aus loop(). Unabhaengig von SET ALGO.
+static volatile bool     frontPending = false;
+static volatile uint64_t frontHitUs   = 0;
+
+void IRAM_ATTR frontISR()
+{
+    const uint64_t nowUs = (uint64_t)esp_timer_get_time();
+    if (testMode || levelMode) { testModeHit(TEST_IDX_FRONT, nowUs); return; }
+    if (frontPending || nowUs < lockoutUntil) return;
+    frontHitUs   = nowUs;
+    frontPending = true;
+    lockoutUntil = nowUs + (uint64_t)cfg.debounceMs * 1000ULL;
 }
 
 static void resetShotState()
@@ -2571,7 +2615,8 @@ static void sendStatus()
     // Schallgeschwindigkeits-Feldern wird die Zeile laenger.
     char line[600];
     snprintf(line, sizeof(line),
-             "{\"type\":\"status\",\"version\":\"%s\",\"mac\":\"%s\",\"lane\":%u,"
+             "{\"type\":\"status\",\"version\":\"%s\",\"board\":\"" BOARD_NAME "\","
+             "\"mac\":\"%s\",\"lane\":%u,"
              "\"uptime_s\":%llu,\"shots\":%u,\"window_ms\":%u,"
              "\"debounce_ms\":%u,\"mics\":%d,"
              "\"buffered\":%u,\"test_mode\":%d%s%s}\n",
@@ -3005,8 +3050,8 @@ static float soundMmPerNs = 0.0003425f;
 // Gemessen wird zudem nur in Ruhephasen (kein Schuss in Arbeit, letzte
 // Mic-Flanke >= 200 ms her). GPIO15 ist ein Strapping-Pin (Bootlog-Ausgabe),
 // unkritisch: der DHT22 haelt die Leitung im Ruhezustand ueber seinen
-// Pull-up auf HIGH, dem Normalzustand beim Booten.
-#define DHT_PIN          15
+// Pull-up auf HIGH, dem Normalzustand beim Booten. Pin DHT_PIN:
+// board_layout.h.
 #define DHT_INTERVAL_MS  30000UL    // Messabstand (DHT22: min. 2 s)
 #define DHT_RETRY_MS     5000UL     // nach fehlgeschlagener Messung
 #define DHT_FIRST_MS     2500UL     // nach Boot/Einschalten (Sensor-Anlaufzeit)
@@ -5000,8 +5045,9 @@ static void sendHelp()
         "#                            echte Ereignisse je Sensor moeglich: Knall/",
         "#                            Papier/Stahl) deutlich kleiner stellen (z.B. 50)",
         "#   SET LEVELMODE=<0|1>      Einstellhilfe Referenzspannungen: je Ausloesung",
-        "#                            nur die Sensornummer ohne Zeilenumbruch (Piezo=0,",
-        "#                            AIR0..AIR5=1..6), Sperrzeit je Sensor = DEBOUNCE.",
+        "#                            nur die Sensornummer ohne Zeilenumbruch (AIR0..",
+        "#                            AIR5=0..5, Piezo=7, Frontplatte=8), Sperrzeit",
+        "#                            je Sensor = DEBOUNCE.",
         "#                            Nur Serial, NICHT persistent (Default 0)",
         "#   SET OFFSETX=<-50000..50000>   Konstanter Korrektur-Offset auf x_um",
         "#                            in 0.001mm, NACH der Trilateration addiert",
@@ -5349,7 +5395,7 @@ static bool handleSet(const String &raw)
         if (testMode) levelMode = false;   // schliessen sich aus
         resetShotState();
         noInterrupts();
-        for (int i = 0; i <= NUM_AIR; i++) { testFired[i] = false; testLastFireUs[i] = 0; }
+        for (int i = 0; i < TEST_SENSORS; i++) { testFired[i] = false; testLastFireUs[i] = 0; }
         interrupts();
         testLastActivityUs = (uint64_t)esp_timer_get_time();
         testSeparatorShown = false;
@@ -5364,10 +5410,21 @@ static bool handleSet(const String &raw)
         if (levelMode) testMode = false;   // schliessen sich aus
         resetShotState();
         noInterrupts();
-        for (int i = 0; i <= NUM_AIR; i++) { testFired[i] = false; testLastFireUs[i] = 0; }
+        for (int i = 0; i < TEST_SENSORS; i++) { testFired[i] = false; testLastFireUs[i] = 0; }
         interrupts();
         emitf("{\"type\":\"ok\",\"set\":\"levelmode\",\"value\":%d,\"lock_ms\":%u}\n",
               levelMode ? 1 : 0, cfg.debounceMs);
+        if (levelMode) {
+            // Einmalige Legende (nur Serial, wie die Ziffern selbst)
+            Serial.println("# LEVELMODE: Sensornummern");
+            for (int i = 0; i < NUM_AIR; i++) {
+                Serial.printf("#   %d = %s\n", i, TEST_SENSOR_NAMES[i]);
+            }
+            Serial.printf("#   %c = %s\n", LEVEL_PIEZO_CHAR, TEST_SENSOR_NAMES[TEST_IDX_PIEZO]);
+            if (FRONT_PIN >= 0) {
+                Serial.printf("#   %c = %s\n", LEVEL_FRONT_CHAR, TEST_SENSOR_NAMES[TEST_IDX_FRONT]);
+            }
+        }
     } else if (key == "TESTCOOLDOWN") {
         long v = val.toInt();
         if (v < 0 || v > 10000) { emitLine("{\"type\":\"error\",\"msg\":\"testcooldown 0-10000\"}\n"); return true; }
@@ -6367,6 +6424,12 @@ void setup()
     // wertet die Flanken je nach cfg.usePiezo aus.
     pinMode(PIEZO_PIN, INPUT);
     attachInterrupt(digitalPinToInterrupt(PIEZO_PIN), piezoISR, RISING);
+    // Frontplatte (Rev 4.19.0) nur, wenn das Layout sie hat (board_layout.h)
+    if (FRONT_PIN >= 0) {
+        const bool noPullup = FRONT_PIN >= 34 && FRONT_PIN <= 39;
+        pinMode(FRONT_PIN, noPullup ? INPUT : INPUT_PULLUP);
+        attachInterrupt(digitalPinToInterrupt(FRONT_PIN), frontISR, RISING);
+    }
     resetShotState();
 
     // Papiervorschub (siehe servicePaperStepper() oben): Treiber zunaechst
@@ -6419,6 +6482,43 @@ void setup()
     emitLine("{\"type\":\"ready\"}\n");
 }
 
+// Frontplatten-Treffer (Rev 4.19.0, siehe frontISR()): verwirft ein evtl.
+// offenes Mic-Sammelfenster (der Aufprall auf der Frontplatte ist auch dort
+// zu hoeren) und meldet einen gueltigen Schuss an der festen Position
+// FRONT_HIT_X_UM/FRONT_HIT_Y_UM (board_layout.h) mit "front":1. Felder wie
+// beim normalen "shot", damit der Stand-PC ihn ohne Sonderbehandlung wertet.
+// Kein Papiervorschub (das Papier wurde nicht getroffen), kein Beitrag zu
+// CAL START (keine Laufzeiten).
+static void processFrontHit()
+{
+    noInterrupts();
+    const uint64_t hitUs = frontHitUs;
+    frontPending = false;
+    interrupts();
+    resetShotState();
+    syntheticShotPending = false;   // ein verworfener TESTSHOOT zaehlt nicht
+
+    shotCounter++;
+    sequenceNo++;
+    if (calActive) {
+        emitf("{\"type\":\"cal\",\"state\":\"skipped\",\"reason\":\"front plate\","
+              "\"progress\":%d,\"need\":%d}\n", calCollected, cfg.calShotCount);
+    }
+    // Eigener Puffer statt emitf(): knapp an EMIT_LINE (360)
+    char line[512];
+    snprintf(line, sizeof(line),
+          "{\"type\":\"shot\",\"seq\":%u,\"algo\":\"%s\",\"front\":1,"
+          "\"air_ns\":[[],[],[],[],[],[]],"
+          "\"x_um\":%ld,\"y_um\":%ld,\"pos_res_um\":0,\"precision_um\":0,"
+          "\"cluster_hits\":0,\"pos_valid\":1,\"sound_act_mps\":%.2f,"
+          "\"raw_follows\":0%s,\"clean\":1,\"hits\":0,\"ts\":%llu}\n",
+          sequenceNo, cfg.algoMode == ALGO_RIM ? "rim" : "classic",
+          (long)FRONT_HIT_X_UM, (long)FRONT_HIT_Y_UM, soundMpsActive,
+          cfg.usePiezo ? ",\"piezo_ns\":null,\"piezo_ok\":0" : "",
+          (unsigned long long)(hitUs / 1000ULL));
+    emitLine(line);
+}
+
 void loop()
 {
     // Reiner Sensor-Testmodus (SET TESTMODE=1): laeuft komplett unabhaengig
@@ -6432,12 +6532,12 @@ void loop()
         // Durchlauf (typisch bei einem echten Schuss) der Array-Index statt
         // der tatsaechlichen zeitlichen Reihenfolge ueber die 0ms-Referenz
         // entscheiden.
-        bool     fired[NUM_AIR + 1];
-        uint64_t fireUs[NUM_AIR + 1];
+        bool     fired[TEST_SENSORS];
+        uint64_t fireUs[TEST_SENSORS];
         bool     anyFired     = false;
         bool     haveBatchMin = false;
         uint64_t batchMinUs   = 0;
-        for (int i = 0; i <= NUM_AIR; i++) {
+        for (int i = 0; i < TEST_SENSORS; i++) {
             fired[i] = testFired[i];
             if (!fired[i]) continue;
             noInterrupts();
@@ -6460,7 +6560,7 @@ void loop()
                 testSeriesStartUs = batchMinUs;
                 testSeriesActive  = true;
             }
-            for (int i = 0; i <= NUM_AIR; i++) {
+            for (int i = 0; i < TEST_SENSORS; i++) {
                 if (!fired[i]) continue;
                 char buf[48];
                 int64_t deltaUs = (int64_t)fireUs[i] - (int64_t)testSeriesStartUs;
@@ -6483,13 +6583,13 @@ void loop()
 
     // Einstellhilfe Referenzspannungen (SET LEVELMODE=1): je Ausloesung nur
     // die Sensornummer, ohne Zeilenumbruch und nur auf Serial (kein JSON,
-    // gehoert nicht auf den TCP-Kanal). Piezo = 0, AIR0..AIR5 = 1..6. Mehrere
+    // gehoert nicht auf den TCP-Kanal). AIR0..AIR5 = 0..5, Piezo = 7, Front = 8. Mehrere
     // Sensoren aus demselben loop()-Durchlauf in zeitlicher Reihenfolge.
     if (levelMode) {
-        uint8_t  idx[NUM_AIR + 1];
-        uint64_t us[NUM_AIR + 1];
+        uint8_t  idx[TEST_SENSORS];
+        uint64_t us[TEST_SENSORS];
         int      n = 0;
-        for (int i = 0; i <= NUM_AIR; i++) {
+        for (int i = 0; i < TEST_SENSORS; i++) {
             if (!testFired[i]) continue;
             noInterrupts();
             testFired[i] = false;
@@ -6501,9 +6601,15 @@ void loop()
             us[k]  = t;
         }
         for (int k = 0; k < n; k++) {
-            Serial.print((char)(idx[k] == NUM_AIR ? '0' : '1' + idx[k]));
+            const uint8_t i = idx[k];
+            Serial.print(i == TEST_IDX_PIEZO ? LEVEL_PIEZO_CHAR
+                         : (i == TEST_IDX_FRONT ? LEVEL_FRONT_CHAR : (char)('0' + i)));
         }
     }
+
+    // Frontplatte (Rev 4.19.0) VOR der Fenster-Auswertung: hat Vorrang vor
+    // einem gleichzeitig offenen Mic-Sammelfenster, siehe processFrontHit().
+    if (frontPending) processFrontHit();
 
     if (cfg.algoMode == ALGO_RIM) {
         // SET ALGO=RIM (siehe airISR()/piezoISR()/processShotAnchored()):

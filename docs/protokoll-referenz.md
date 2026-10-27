@@ -7,7 +7,7 @@ kann. Beschreibt den **Ist-Zustand**, keine geplanten Erweiterungen (dafür sieh
 `docs/remote-interaktion-konzept.md` im selben Repo).
 
 - Firmware-Datei: `src/schiessstand_firmware.ino`
-- Firmware-Version zum Zeitpunkt dieser Doku: **4.18.0**
+- Firmware-Version zum Zeitpunkt dieser Doku: **4.19.0**
 - Bei Abweichungen zwischen diesem Dokument und dem Quellcode gilt der
   Quellcode als maßgeblich.
 - Rev 4.9.0 hat die erste Umsetzungsstufe aus
@@ -70,9 +70,17 @@ kann. Beschreibt den **Ist-Zustand**, keine geplanten Erweiterungen (dafür sieh
   ein Einheitenfehler), `BSHIFTPCT` 30 statt 40.
 - Rev 4.18.0: `SET LEVELMODE=0|1` (5.2) - Einstellhilfe für die
   Komparator-Referenzspannungen: je Sensor-Auslösung nur die Sensornummer als
-  einzelnes Zeichen ohne Zeilenumbruch, **nur auf Serial** (Piezo = `0`,
-  AIR0..AIR5 = `1`..`6`), Sperrzeit je Sensor = `DEBOUNCE`. Für den Host ohne
+  einzelnes Zeichen ohne Zeilenumbruch, **nur auf Serial** (AIR0..AIR5 = `0`..`5`,
+  Piezo = `7`), Sperrzeit je Sensor = `DEBOUNCE`. Beim Einschalten einmalig
+  eine Legende Nummer -> Mikrofonposition auf Serial. Für den Host ohne
   Bedeutung außer der `ok`-Antwort.
+- Rev 4.19.0: Platinenlayout 1.0 mit **Frontplatte**: ein Treffer auf der
+  Frontplatte (Scheibe verfehlt) kommt als gültiger `shot` mit `"front":1`
+  an der festen Position `x_um=110000`, `y_um=-110000` (rechts unten),
+  `clean=1`, `pos_valid=1`, `hits=0`, leeres `air_ns`. Ein gleichzeitig von
+  den Mikrofonen erkannter Schuss wird verworfen. Neues Feld `board`
+  (Platinenlayout, z.B. `"1.0"`) in `status`. `LEVELMODE` zeigt die
+  Frontplatte als `8`.
 
 ---
 
@@ -244,6 +252,7 @@ Bei aktivem MCPWM-Capture (siehe `capture`):
 | Feld | Typ | Bedeutung |
 |---|---|---|
 | `version` | string | Firmware-Version (`FW_VERSION`) |
+| `board` | string | **seit Rev 4.19.0**: Platinenlayout, für das die Firmware gebaut ist (`"0.9"`, `"1.0"`, siehe `include/board_layout.h`) |
 | `mac` | string | **Geräte-ID seit Rev 4.9.0**: Basis-MAC-Adresse (`esp_read_mac()`, Format `AA:BB:CC:DD:EE:FF`), unabhängig vom WLAN-Verbindungsstatus - stabile Kennung für die Stand-PC-Datenhaltung, unabhängig von der frei vergebbaren `lane` |
 | `lane` | uint | Bahnnummer (`SET LANE`) |
 | `uptime_s` | uint64 | Sekunden seit Boot (`esp_timer`, nicht Wanduhrzeit) |
@@ -414,6 +423,7 @@ Stand-PC-Seite):
 | `sound_act_mps` | float (m/s) | **seit Rev 4.16.0**: für diesen Schuss verwendete Schallgeschwindigkeit (bei `SET DHT=1` aus der Messung, ändert sich daher über die Zeit) |
 | `raw_follows` | 0/1 | **seit Rev 4.16.0**: 1 = als **unmittelbar nächste Zeile** folgt ein `raw`-Telegramm mit derselben `seq` (siehe 4.5c) - der Host kann mit der Anzeige darauf warten. 0 bei `RAWLOG=0` oder wenn dieser `shot` mangels TCP-Verbindung im Offline-Puffer landet (das `raw` wird nicht gepuffert und käme beim Nachliefern nie an) |
 | `zone` | `"A"`/`"B"`/`"C"` | **seit Rev 4.17.0**, nur bei aktiver Zonen-Kalibrierung: Zone mit dem größten Anteil an der Lage (7.3c). `x_um`/`y_um` sind dann bereits mit den Zonen-Sätzen gerechnet, `pos_res_um`/`precision_um`/`cluster_hits` stammen aus der Rechnung dieser Zone |
+| `front` | 1 | **seit Rev 4.19.0**, nur bei einem Treffer auf der Frontplatte (Scheibe verfehlt, Layout 1.0): Position fest `x_um=110000`/`y_um=-110000`, `pos_valid=1`, `clean=1`, `hits=0`, `air_ns` leer, `pos_res_um`/`precision_um`/`cluster_hits` = 0, bei `PIEZO=1` `piezo_ns=null`/`piezo_ok=0`. Fehlt das Feld, ist es ein normaler Scheibentreffer |
 | `piezo_ns` | int oder `null` | wie bei `reject`, nur wenn `SET PIEZO=1` |
 | `piezo_ok` | 0/1 | nur wenn `SET PIEZO=1`: ob die Piezo-Verzögerung im erwarteten Fenster (`PIEZOMIN`..`PIEZOMAX`) lag |
 | `clean` | 0/1 | **zusammenfassendes Gütekriterium**, siehe Formel unten - der Stand-PC kann sich hierauf verlassen, statt die Schwellenlogik selbst nachzubilden |
@@ -658,7 +668,7 @@ Werte case-sensitiv.
 | `PIEZOMAX` | 0-5000 (µs) | 1400 | – | Max. erwartete Piezo-Verzögerung / Ausreißer-Obergrenze |
 | `TESTMODE` | 0\|1 | 0 | – (nicht persistent) | Sensor-Diagnosemodus, siehe Abschnitt 8 |
 | `TESTCOOLDOWN` | 0-10000 (ms) | 3000 | – | Mindestabstand ident. Meldungen im Testmodus |
-| `LEVELMODE` | 0\|1 | 0 | – (nicht persistent) | **seit Rev 4.18.0**: Einstellhilfe Referenzspannungen - je Auslösung nur die Sensornummer ohne Zeilenumbruch auf Serial (Piezo `0`, AIR0..AIR5 `1`..`6`), Sperrzeit je Sensor = `DEBOUNCE`. Schuss-Auswertung ruht, schließt `TESTMODE` aus (und umgekehrt), keine Ausgabe über TCP. Antwort `{"type":"ok","set":"levelmode","value":1,"lock_ms":100}` |
+| `LEVELMODE` | 0\|1 | 0 | – (nicht persistent) | **seit Rev 4.18.0**: Einstellhilfe Referenzspannungen - je Auslösung nur die Sensornummer ohne Zeilenumbruch auf Serial (AIR0..AIR5 `0`..`5`, Piezo `7`, Frontplatte `8`), Sperrzeit je Sensor = `DEBOUNCE`. Beim Einschalten einmalig eine Legende (`# 0 = AIR0 links-unten` …) auf Serial. Schuss-Auswertung ruht, schließt `TESTMODE` aus (und umgekehrt), keine Ausgabe über TCP. Antwort `{"type":"ok","set":"levelmode","value":1,"lock_ms":100}` |
 | `OFFSETX` | -50000..50000 (0.001mm) | 0 | – | konstanter Nachkorrektur-Offset x |
 | `OFFSETY` | -50000..50000 (0.001mm) | 0 | – | wie `OFFSETX`, y |
 | `SOUNDSPEED` | 300.0-400.0 (m/s) | 342.5 | – | Schallgeschwindigkeit bei `DHT=0` bzw. ohne gültige Messung. Seit Rev 4.15.0 mit Nachkommastelle, Default 342.5 (bis 4.14: Ganzzahl, Default 343 - ein gespeicherter Wert bleibt beim Update erhalten). **Rein manuell**, wird von `CAL START` NICHT verändert. Antwort enthält zusätzlich `active_mps` |

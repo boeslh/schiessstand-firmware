@@ -1,6 +1,15 @@
 /*
  * ============================================================================
  *  Elektronischer Schießstand – ESP32 Firmware
+ *  Rev 4.18.0 – NEU SET LEVELMODE=0|1: Einstellhilfe fuer die Komparator-
+ *              Referenzspannungen. Je Sensor-Ausloesung wird nur die
+ *              Sensornummer als einzelnes Zeichen OHNE Zeilenumbruch auf
+ *              Serial ausgegeben (Piezo = 0, AIR0..AIR5 = 1..6), Sperrzeit
+ *              je Sensor = SET DEBOUNCE. Schuss-Auswertung ruht solange
+ *              (wie TESTMODE, schliessen sich gegenseitig aus), nicht
+ *              persistent, keine Ausgabe auf TCP.
+ * ============================================================================
+ *
  *  Rev 4.17.0 – NEU Zonen-Kalibrierung (nur ALGO=CLASSIC, Default aus):
  *              Der Knall ist je nach getroffenen Papierlagen unterschiedlich
  *              laut - die Komparatoren loesen dadurch lageabhaengig spaeter
@@ -1101,7 +1110,7 @@
 // Konstanten & Werks-Defaults (greifen nur bei leerem NVS)
 // ---------------------------------------------------------------------------
 
-#define FW_VERSION   "4.17.0"
+#define FW_VERSION   "4.18.0"
 #define SERIAL_BAUD  115200
 #define NVS_NS       "schiessstd"     // NVS-Namespace
 
@@ -1846,6 +1855,13 @@ static float              rimMaxDistMm  = 320.0f; // siehe updateRimMaxDist()
 // kleiner stellen (z.B. 50ms), um alle Ereignisse je Sensor zu sehen.
 #define TEST_IDLE_US             5000000ULL   // Trennlinie nach 5s Stille
 static bool testMode = false;
+// SET LEVELMODE=1 (Rev 4.18.0): Einstellhilfe fuer die Komparator-
+// Referenzspannungen - je Ausloesung nur die Sensornummer als einzelnes
+// Zeichen auf Serial, OHNE Zeilenumbruch (Piezo = 0, AIR0..AIR5 = 1..6).
+// Nutzt dieselbe Erfassung wie der Testmodus (testModeHit()), Sperrzeit je
+// Sensor aber SET DEBOUNCE statt SET TESTCOOLDOWN. Schliesst TESTMODE aus,
+// nicht persistent.
+static bool levelMode = false;
 static volatile bool     testFired[NUM_AIR + 1]   = {false};  // Index NUM_AIR = Piezo
 static volatile uint64_t testLastFireUs[NUM_AIR + 1] = {0};
 static uint64_t testLastActivityUs = 0;   // fuer 5s-Trennlinie, nur in loop()
@@ -1866,7 +1882,8 @@ static const char *TEST_SENSOR_NAMES[NUM_AIR + 1] = {
 // merken und Meldeflag setzen, komplett unabhaengig von Schuss-/TDOA-Zustand.
 static inline void IRAM_ATTR testModeHit(uint8_t sensorIdx, uint64_t nowUs)
 {
-    const uint64_t cooldownUs = (uint64_t)cfg.testCooldownMs * 1000ULL;
+    const uint64_t cooldownUs =
+        (uint64_t)(levelMode ? cfg.debounceMs : cfg.testCooldownMs) * 1000ULL;
     if (testLastFireUs[sensorIdx] != 0
         && (nowUs - testLastFireUs[sensorIdx]) < cooldownUs) {
         return;
@@ -1887,7 +1904,7 @@ static volatile uint32_t lastAirEdgeUs = 0;
 static void IRAM_ATTR airEdge(uint32_t idx, uint32_t cc, uint64_t nowUs)
 {
     lastAirEdgeUs = (uint32_t)nowUs;
-    if (testMode) { testModeHit((uint8_t)idx, nowUs); return; }
+    if (testMode || levelMode) { testModeHit((uint8_t)idx, nowUs); return; }
 
     // --- Ringpuffer (SET ALGO=RIM, siehe Deklaration oben) ----------------
     // Laeuft IMMER mit, unabhaengig von SET ALGO und WAEHREND der Sperrzeit/
@@ -1948,7 +1965,7 @@ static void IRAM_ATTR airEdge(uint32_t idx, uint32_t cc, uint64_t nowUs)
 // jeweils letzte behalten, damit der Ring nicht mit Prellern volllaeuft.
 static void IRAM_ATTR airFall(uint32_t idx, uint32_t cc, uint32_t nowUs32)
 {
-    if (testMode) return;
+    if (testMode || levelMode) return;
     if (freezeActive && (int32_t)(cc - freezeCC) > 0) return;   // siehe airEdge()
     const uint8_t h    = fallHead[idx];
     const uint8_t prev = (h + FALL_RING - 1) % FALL_RING;
@@ -2263,7 +2280,7 @@ void IRAM_ATTR piezoISR()
 {
     const uint32_t cc = esp_cpu_get_cycle_count();   // ZUERST, siehe airISR()
     const uint64_t nowUs = (uint64_t)esp_timer_get_time();
-    if (testMode) { testModeHit(NUM_AIR, nowUs); return; }
+    if (testMode || levelMode) { testModeHit(NUM_AIR, nowUs); return; }
 
     if (cfg.algoMode == ALGO_RIM) {
         // Ringpuffer-Pfad: das Piezo ist hier der ALLEINIGE Trigger (siehe
@@ -4982,6 +4999,10 @@ static void sendHelp()
         "#                            Fuer die Analyse echter Schuesse (mehrere",
         "#                            echte Ereignisse je Sensor moeglich: Knall/",
         "#                            Papier/Stahl) deutlich kleiner stellen (z.B. 50)",
+        "#   SET LEVELMODE=<0|1>      Einstellhilfe Referenzspannungen: je Ausloesung",
+        "#                            nur die Sensornummer ohne Zeilenumbruch (Piezo=0,",
+        "#                            AIR0..AIR5=1..6), Sperrzeit je Sensor = DEBOUNCE.",
+        "#                            Nur Serial, NICHT persistent (Default 0)",
         "#   SET OFFSETX=<-50000..50000>   Konstanter Korrektur-Offset auf x_um",
         "#                            in 0.001mm, NACH der Trilateration addiert",
         "#                            (Default 0, z.B. gg. Messgitter-Versatz)",
@@ -5325,6 +5346,7 @@ static bool handleSet(const String &raw)
         // Bewusst NICHT persistiert (kein saveVal) - siehe Testmodus-
         // Hinweis bei testMode oben: nach Reboot immer wieder aus.
         testMode = (v == 1);
+        if (testMode) levelMode = false;   // schliessen sich aus
         resetShotState();
         noInterrupts();
         for (int i = 0; i <= NUM_AIR; i++) { testFired[i] = false; testLastFireUs[i] = 0; }
@@ -5333,6 +5355,19 @@ static bool handleSet(const String &raw)
         testSeparatorShown = false;
         testSeriesActive   = false;
         emitf("{\"type\":\"ok\",\"set\":\"testmode\",\"value\":%d}\n", testMode ? 1 : 0);
+    } else if (key == "LEVELMODE") {
+        // Rev 4.18.0: Einstellhilfe Referenzspannungen (siehe levelMode oben),
+        // bewusst NICHT persistiert - nach Reboot immer aus.
+        long v = val.toInt();
+        if (v != 0 && v != 1) { emitLine("{\"type\":\"error\",\"msg\":\"levelmode 0|1\"}\n"); return true; }
+        levelMode = (v == 1);
+        if (levelMode) testMode = false;   // schliessen sich aus
+        resetShotState();
+        noInterrupts();
+        for (int i = 0; i <= NUM_AIR; i++) { testFired[i] = false; testLastFireUs[i] = 0; }
+        interrupts();
+        emitf("{\"type\":\"ok\",\"set\":\"levelmode\",\"value\":%d,\"lock_ms\":%u}\n",
+              levelMode ? 1 : 0, cfg.debounceMs);
     } else if (key == "TESTCOOLDOWN") {
         long v = val.toInt();
         if (v < 0 || v > 10000) { emitLine("{\"type\":\"error\",\"msg\":\"testcooldown 0-10000\"}\n"); return true; }
@@ -6443,6 +6478,30 @@ void loop()
             emitLine("----------");
             testSeparatorShown = true;
             testSeriesActive   = false;
+        }
+    }
+
+    // Einstellhilfe Referenzspannungen (SET LEVELMODE=1): je Ausloesung nur
+    // die Sensornummer, ohne Zeilenumbruch und nur auf Serial (kein JSON,
+    // gehoert nicht auf den TCP-Kanal). Piezo = 0, AIR0..AIR5 = 1..6. Mehrere
+    // Sensoren aus demselben loop()-Durchlauf in zeitlicher Reihenfolge.
+    if (levelMode) {
+        uint8_t  idx[NUM_AIR + 1];
+        uint64_t us[NUM_AIR + 1];
+        int      n = 0;
+        for (int i = 0; i <= NUM_AIR; i++) {
+            if (!testFired[i]) continue;
+            noInterrupts();
+            testFired[i] = false;
+            const uint64_t t = testLastFireUs[i];
+            interrupts();
+            int k = n++;
+            while (k > 0 && us[k - 1] > t) { idx[k] = idx[k - 1]; us[k] = us[k - 1]; k--; }
+            idx[k] = (uint8_t)i;
+            us[k]  = t;
+        }
+        for (int k = 0; k < n; k++) {
+            Serial.print((char)(idx[k] == NUM_AIR ? '0' : '1' + idx[k]));
         }
     }
 

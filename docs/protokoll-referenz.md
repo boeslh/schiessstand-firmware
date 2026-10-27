@@ -7,7 +7,7 @@ kann. Beschreibt den **Ist-Zustand**, keine geplanten Erweiterungen (dafür sieh
 `docs/remote-interaktion-konzept.md` im selben Repo).
 
 - Firmware-Datei: `src/schiessstand_firmware.ino`
-- Firmware-Version zum Zeitpunkt dieser Doku: **4.17.0**
+- Firmware-Version zum Zeitpunkt dieser Doku: **4.18.0**
 - Bei Abweichungen zwischen diesem Dokument und dem Quellcode gilt der
   Quellcode als maßgeblich.
 - Rev 4.9.0 hat die erste Umsetzungsstufe aus
@@ -68,6 +68,11 @@ kann. Beschreibt den **Ist-Zustand**, keine geplanten Erweiterungen (dafür sieh
   `shot`. Ablauf siehe 7.3c. `CAL RESET` verwirft auch die Zonen-Sätze.
   Werks-Defaults (nur bei leerem NVS): `RADIUS` 4000 statt 200 (0,2 mm war
   ein Einheitenfehler), `BSHIFTPCT` 30 statt 40.
+- Rev 4.18.0: `SET LEVELMODE=0|1` (5.2) - Einstellhilfe für die
+  Komparator-Referenzspannungen: je Sensor-Auslösung nur die Sensornummer als
+  einzelnes Zeichen ohne Zeilenumbruch, **nur auf Serial** (Piezo = `0`,
+  AIR0..AIR5 = `1`..`6`), Sperrzeit je Sensor = `DEBOUNCE`. Für den Host ohne
+  Bedeutung außer der `ok`-Antwort.
 
 ---
 
@@ -653,6 +658,7 @@ Werte case-sensitiv.
 | `PIEZOMAX` | 0-5000 (µs) | 1400 | – | Max. erwartete Piezo-Verzögerung / Ausreißer-Obergrenze |
 | `TESTMODE` | 0\|1 | 0 | – (nicht persistent) | Sensor-Diagnosemodus, siehe Abschnitt 8 |
 | `TESTCOOLDOWN` | 0-10000 (ms) | 3000 | – | Mindestabstand ident. Meldungen im Testmodus |
+| `LEVELMODE` | 0\|1 | 0 | – (nicht persistent) | **seit Rev 4.18.0**: Einstellhilfe Referenzspannungen - je Auslösung nur die Sensornummer ohne Zeilenumbruch auf Serial (Piezo `0`, AIR0..AIR5 `1`..`6`), Sperrzeit je Sensor = `DEBOUNCE`. Schuss-Auswertung ruht, schließt `TESTMODE` aus (und umgekehrt), keine Ausgabe über TCP. Antwort `{"type":"ok","set":"levelmode","value":1,"lock_ms":100}` |
 | `OFFSETX` | -50000..50000 (0.001mm) | 0 | – | konstanter Nachkorrektur-Offset x |
 | `OFFSETY` | -50000..50000 (0.001mm) | 0 | – | wie `OFFSETX`, y |
 | `SOUNDSPEED` | 300.0-400.0 (m/s) | 342.5 | – | Schallgeschwindigkeit bei `DHT=0` bzw. ohne gültige Messung. Seit Rev 4.15.0 mit Nachkommastelle, Default 342.5 (bis 4.14: Ganzzahl, Default 343 - ein gespeicherter Wert bleibt beim Update erhalten). **Rein manuell**, wird von `CAL START` NICHT verändert. Antwort enthält zusätzlich `active_mps` |

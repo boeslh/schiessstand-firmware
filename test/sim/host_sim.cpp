@@ -43,7 +43,7 @@ static bool oldSolve(const Geometry &g, const OldCfg &oc, const double t[NMIC], 
         int ci = nc; cx[nc] = x; cy[nc] = y; nc++;
         float rs = 0; int nk = 0;
         for (int k = 0; k < n; k++) { int m = all[k]; if (m==ref||m==a||m==b) continue;
-            float dc = sqrtf((x-g.micX[m])*(x-g.micX[m])+(y-g.micY[m])*(y-g.micY[m])+g.standoffMm*g.standoffMm);
+            float dc = sqrtf((x-g.micX[m])*(x-g.micX[m])+(y-g.micY[m])*(y-g.micY[m])+g.micZ[m]*g.micZ[m]);
             float rc = (float)((t[m]-t[ref])*g.soundMmPerNs); rs += fabsf(dc-(d+rc)); nk++; }
         float r = nk ? rs/nk : 0;
         if (!found || r < bestRes) { found = true; bestRes = r; bx = x; by = y; bd = d; bref = ref; ba = a; bb = b; bestIdx = ci; }
@@ -53,7 +53,7 @@ static bool oldSolve(const Geometry &g, const OldCfg &oc, const double t[NMIC], 
         float sx = 0, sy = 0;
         for (int k = 0; k < n; k++) { int m = all[k]; if (m==bref||m==ba||m==bb) continue;
             float mdx = g.micX[m]-bx, mdy = g.micY[m]-by, dm = sqrtf(mdx*mdx+mdy*mdy);
-            float dc = sqrtf(dm*dm + g.standoffMm*g.standoffMm);
+            float dc = sqrtf(dm*dm + g.micZ[m]*g.micZ[m]);
             float rc = (float)((t[m]-t[bref])*g.soundMmPerNs);
             float sh = (dc-(bd+rc))*oc.bshiftPct/100.0f;
             sh = std::max(-oc.bshiftCap, std::min(oc.bshiftCap, sh));
@@ -90,7 +90,7 @@ static void fwShift(const Geometry &g, const FwCfg &fc, float x, float y, float 
         const float mdx = g.micX[m] - x, mdy = g.micY[m] - y;
         const float distM = sqrtf(mdx*mdx + mdy*mdy);
         if (distM < 1.0e-3f) continue;
-        const float dc = sqrtf(mdx*mdx + mdy*mdy + g.standoffMm*g.standoffMm);
+        const float dc = sqrtf(mdx*mdx + mdy*mdy + g.micZ[m]*g.micZ[m]);
         const float rc = (float)((t[m] - t[ref]) * g.soundMmPerNs);
         float sh = (dc - (d + rc)) * ((float)fc.bshiftPct / 100.0f);
         sh = std::max(-fc.bshiftCap, std::min(fc.bshiftCap, sh));
@@ -107,7 +107,7 @@ static float fwLsqPath(const Geometry &g, const FwCfg &fc, int i, float x, float
     if (rho < 1.0e-3f) rho = 1.0e-3f;
     float rr = rho - fc.lsqPelletR;
     if (rr < 0.0f) rr = 0.0f;
-    const float D = sqrtf(rr*rr + g.standoffMm*g.standoffMm);
+    const float D = sqrtf(rr*rr + g.micZ[i]*g.micZ[i]);
     const float k = rr / (D * rho);
     *gx = k * dx; *gy = k * dy;
     return D;
@@ -215,7 +215,7 @@ static bool fwSolve(const Geometry &g, const FwCfg &fc, const double t[NMIC], co
         int ci = nc; cx[nc] = x; cy[nc] = y; cd[nc] = d; cr[nc] = ref; ca[nc] = a; cb[nc] = b; nc++;
         float rs = 0; int nk = 0;
         for (int k = 0; k < n; k++) { int m = all[k]; if (m==ref||m==a||m==b) continue;
-            float dc = sqrtf((x-g.micX[m])*(x-g.micX[m])+(y-g.micY[m])*(y-g.micY[m])+g.standoffMm*g.standoffMm);
+            float dc = sqrtf((x-g.micX[m])*(x-g.micX[m])+(y-g.micY[m])*(y-g.micY[m])+g.micZ[m]*g.micZ[m]);
             float rc = (float)((t[m]-t[ref])*g.soundMmPerNs); rs += fabsf(dc-(d+rc)); nk++; }
         float r = nk ? rs/nk : 0;
         if (!found || r < bestRes) { found = true; bestRes = r; bx = x; by = y; bd = d; bref = ref; ba = a; bb = b; bestIdx = ci; }
@@ -283,7 +283,7 @@ int main()
     const float mx[NMIC] = {-hx, hx, -hx, hx, -hx, hx};
     const float my[NMIC] = {-hy, -hy, hy, hy, 0, 0};
     memcpy(g.micX, mx, sizeof(mx)); memcpy(g.micY, my, sizeof(my));
-    g.standoffMm = 28; g.soundMmPerNs = 0.000355f; g.pelletRadiusMm = 2.25f; g.maxDistMm = 320;
+    for (int i = 0; i < NMIC; i++) g.micZ[i] = 28; g.soundMmPerNs = 0.000355f; g.pelletRadiusMm = 2.25f; g.maxDistMm = 320;
 
     Params p; p.minMics = 4;
     Scenario sc[] = {

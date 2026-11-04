@@ -39,7 +39,8 @@ wenn sie bisher primaer fuer manuelle Bedienung (Serial-Terminal) gedacht war.
   Absicherung** gegen Fehlkonfiguration (siehe 5.2).
 - Kalibrierung (`CAL START/ABORT/STATUS/RESET`) landet nur im NVS des jeweiligen
   Geraets. Bei Tausch der Platine oder `FACTORY` ist sie weg. Es gibt schon ein
-  `"type":"cal","state":"done","offsets_ns":[...]`-Telegramm gefolgt von
+  `"type":"cal","state":"done","offsets_ns":[...]`-Telegramm (seit Rev 4.20.0
+  `dist_um` statt `offsets_ns`) gefolgt von
   `sendShowConfig()` (Zeile ~1910-1922) - der Stand-PC koennte das heute schon
   mitschneiden, tut es aber (vermutlich) nicht.
 - Es gibt **keine stabile Geraete-ID**. `cfg.lane` ist eine vom Nutzer vergebene
@@ -244,16 +245,19 @@ Zwei Faelle, die beide abgedeckt werden sollten:
 
 ### 7.1 Passiv mitschneiden (kein neuer Firmware-Code noetig)
 Der ESP32 sendet bei `CAL START` bereits laufend Fortschritt
-(`"state":"waiting"`), am Ende `"state":"done"` mit `offsets_ns` **und**
-anschliessend automatisch die volle `sendShowConfig()` (enthaelt auch
-`sound_mps`, die Standoff-Werte etc.). Der Stand-PC muss dafuer nur:
+(`"state":"waiting"`), am Ende `"state":"done"` mit `dist_um` (bis Rev 4.19
+`offsets_ns`) **und** anschliessend automatisch die volle `sendShowConfig()`
+(enthaelt auch `mic_layout`, `temp_set_c` etc.). Der Stand-PC muss dafuer nur:
 
 - auf `"type":"cal","state":"done"` **und** das darauf folgende
   `"type":"config"` lauschen (beide auf derselben Verbindung, direkt
   nacheinander),
 - zusammen mit der `device_id` (siehe Abschnitt 2) als
   Kalibrierungs-Snapshot fuer dieses Geraet speichern (z.B. Tabelle
-  `calibration_history(device_id, timestamp, mic_offsets_ns[], sound_mps, ...)`).
+  `calibration_history(device_id, timestamp, mic_dist_um[], mic_layout, ...)`).
+  Seit Rev 4.20.0 gehoert die Schallgeschwindigkeit nicht mehr zur
+  Kalibrierung (nur Temperatur), Kalibrierungen von vor 4.20.0 sind nicht
+  uebertragbar.
 
 Das ist die eigentliche Antwort auf "Kalibrierung soll auf dem Server
 gespeichert werden koennen" - **passives Mitschneiden vorhandener Telegramme**,
@@ -262,7 +266,7 @@ kein Uploadbefehl noetig. Minimal-invasiv, keine Aenderung an der Firmware.
 ### 7.2 Aktiv zuruckspielen (Restore nach Tausch/Factory-Reset)
 Fuer den Fall "Mikrofon-Platine getauscht" oder "`FACTORY` versehentlich
 ausgefuehrt" braucht es einen Weg, eine gespeicherte Kalibrierung wieder in den
-ESP32 zu schreiben. Heute ginge das nur mit N einzelnen `SET OFS<i>=...`-Befehlen
+ESP32 zu schreiben. Ohne Bulk-Befehl ginge das nur mit N einzelnen `SET OFS<i>=...`-Befehlen
 hintereinander (fehleranfaellig: Verbindung bricht mitten in der Sequenz ab ->
 inkonsistenter Zwischenzustand). Vorschlag: ein atomarer Bulk-Befehl:
 
@@ -271,14 +275,18 @@ CAL IMPORT ofs0=120,ofs1=-45,ofs2=0,ofs3=30,ofs4=-10,ofs5=5,sound_mps=354
 {"type":"ok","cmd":"cal_import"}
 ```
 
+> **Umgesetzt** seit Rev 4.9.0; seit Rev 4.20.0 mit Entfernungskorrekturen
+> statt Offsets/Schallgeschwindigkeit:
+> `CAL IMPORT DIST0=0,DIST1=470,DIST2=-3650,DIST3=-1400,DIST4=-2170,DIST5=-220`
+> (Werte in 0.001 mm, siehe `docs/protokoll-referenz.md` 5.3).
+
 - Parser validiert **erst alle** Werte (Bereichspruefung wie bei den
   bestehenden einzelnen `SET OFS<i>`-Handlern), schreibt **erst dann** alle
   NVS-Keys - kein Teilzustand bei Abbruch mitten in der Uebertragung.
 - Reine Erweiterung des bestehenden `handleSet()`/`handleCommand()`-Musters,
   keine neue Systematik.
-- `tools/calibrate_mics.py` (druckt heute `SET MPOSX<i>=...`-Zeilen zum
-  manuellen Einfuegen) koennte spaeter direkt `CAL IMPORT ...` erzeugen -
-  optionaler Folgeschritt, kein Teil der Firmware-Aenderung selbst.
+- `tools/calibrate_mics.py` erzeugt seit Rev 4.20.0 direkt die passende
+  `CAL IMPORT DIST0=...`-Zeile (und einzelne `SET DIST<i>=...`).
 
 ## 8. Stand-PC-seitige Architektur (Empfehlung)
 

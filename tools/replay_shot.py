@@ -4,19 +4,26 @@ Rechnet "shot"-Telegramme des Schiessstand-ESP32 offline nach.
 
 Bildet solveAirPair()/solveAirPosition() aus schiessstand_firmware.ino 1:1
 nach (Hyperbel-Trilateration, siehe dortige Kommentare) - u.a. gedacht, um
-Was-waere-wenn-Fragen zu beantworten (z.B. "wie wuerde sich cluster_hits mit
-einer anderen Schallgeschwindigkeit aendern?"), ohne dafuer neue Firmware
-flashen und Schuesse abfeuern zu muessen.
+Was-waere-wenn-Fragen zu beantworten (z.B. "wie wuerde sich cluster_hits bei
+einer anderen Temperatur aendern?"), ohne dafuer neue Firmware flashen und
+Schuesse abfeuern zu muessen.
+
+Stand Firmware Rev 4.20.0: Mic-Positionen aus der Mikrofon-Anordnung
+(mic_layout, siehe mic_geometry.py / board_layout.h) inkl. der Entfernungs-
+korrektur mic_dist_um (SET DIST<i>), Schallgeschwindigkeit nur aus der
+Temperatur (temp_set_c bzw. --temp). Kein Timing-Offset mehr.
 
 Nutzung: Konsolen-Ausgabe des ESP32 (SHOW-Zeile + beliebig viele shot-Zeilen,
 z.B. per Copy-Paste aus PuTTY) in eine Datei speichern und
 
-    python replay_shot.py log.txt --soundspeed 357
+    python replay_shot.py log.txt --temp 15
 
-Die SHOW-Zeile (type=config) liefert automatisch Ziel-Modus/Mic-Offsets/
-Cluster-Radius als Basis; alles davon kann per Kommandozeile ueberschrieben
-werden (z.B. um mehrere Schallgeschwindigkeiten durchzuprobieren, ohne das
-Geraet neu konfigurieren zu muessen). Ohne Datei-Argument wird stdin gelesen.
+Die SHOW-Zeile (type=config) liefert automatisch Anordnung/Entfernungs-
+korrekturen/Ersatztemperatur/Cluster-Radius als Basis; alles davon kann per
+Kommandozeile ueberschrieben werden. Ohne Datei-Argument wird stdin gelesen.
+Hinweis: lief die Firmware mit SET DHT=1, steht die tatsaechlich verwendete
+Schallgeschwindigkeit im shot-Feld sound_act_mps - sie wird dann je Schuss
+uebernommen, sofern --temp nicht angegeben ist.
 Jede erkannte "shot"-Zeile wird nachgerechnet und der eigenen Neuberechnung
 gegenuebergestellt (falls x_um/y_um/etc. im Telegramm vorhanden sind).
 
@@ -49,29 +56,20 @@ import json
 import math
 import sys
 
+import mic_geometry
 import rim_model
 
-MIC_HALF_X = 115.0
-GEOMETRY = {
-    "steel": {"half_y": 100.0, "standoff": 30.0},
-    "paper": {"half_y": 85.0, "standoff": 28.0},
-}
 
-
-def mic_positions(half_y, half_x=MIC_HALF_X):
-    x = [-half_x, +half_x, -half_x, +half_x, -half_x, +half_x]
-    y = [-half_y, -half_y, +half_y, +half_y, 0.0, 0.0]
-    return x, y
-
-
-def solve_pair(ref, a, b, t, mic_x, mic_y, standoff, sound_mm_per_ns):
-    xr, yr = mic_x[ref], mic_y[ref]
+def solve_pair(ref, a, b, t, mic_x, mic_y, mic_z, sound_mm_per_ns):
+    # wie solveAirPair(): eigenes z je Mic, K = X^2+Y^2+Z^2
+    xr, yr, zr = mic_x[ref], mic_y[ref], mic_z[ref]
     ra = (t[a] - t[ref]) * sound_mm_per_ns
     rb = (t[b] - t[ref]) * sound_mm_per_ns
+    kr = xr ** 2 + yr ** 2 + zr ** 2
     a1, b1, c1 = 2 * (mic_x[a] - xr), 2 * (mic_y[a] - yr), 2 * ra
-    d1 = (mic_x[a] ** 2 + mic_y[a] ** 2) - (xr ** 2 + yr ** 2) - ra ** 2
+    d1 = (mic_x[a] ** 2 + mic_y[a] ** 2 + mic_z[a] ** 2) - kr - ra ** 2
     a2, b2, c2 = 2 * (mic_x[b] - xr), 2 * (mic_y[b] - yr), 2 * rb
-    d2 = (mic_x[b] ** 2 + mic_y[b] ** 2) - (xr ** 2 + yr ** 2) - rb ** 2
+    d2 = (mic_x[b] ** 2 + mic_y[b] ** 2 + mic_z[b] ** 2) - kr - rb ** 2
 
     det = a1 * b2 - a2 * b1
     if abs(det) < 1e-6:
@@ -84,7 +82,7 @@ def solve_pair(ref, a, b, t, mic_x, mic_y, standoff, sound_mm_per_ns):
     px, py = x0 - xr, y0 - yr
     qa = 1 - x1 * x1 - y1 * y1
     qb = -2 * (px * x1 + py * y1)
-    qc = -(px * px + py * py + standoff * standoff)
+    qc = -(px * px + py * py + zr * zr)
 
     if abs(qa) < 1e-6:
         if abs(qb) < 1e-6:
@@ -108,7 +106,7 @@ def solve_pair(ref, a, b, t, mic_x, mic_y, standoff, sound_mm_per_ns):
     return x0 + x1 * d, y0 + y1 * d, d
 
 
-def solve_position(t, seen, mic_x, mic_y, standoff, sound_mm_per_ns, cluster_radius_mm):
+def solve_position(t, seen, mic_x, mic_y, mic_z, sound_mm_per_ns, cluster_radius_mm):
     all_idx = [i for i in range(6) if seen[i]]
     if len(all_idx) < 3:
         return None
@@ -122,7 +120,7 @@ def solve_position(t, seen, mic_x, mic_y, standoff, sound_mm_per_ns, cluster_rad
         trio = [i0, i1, i2]
         ref = min(trio, key=lambda k: t[k])
         a, b = [k for k in trio if k != ref]
-        result = solve_pair(ref, a, b, t, mic_x, mic_y, standoff, sound_mm_per_ns)
+        result = solve_pair(ref, a, b, t, mic_x, mic_y, mic_z, sound_mm_per_ns)
         if result is None:
             continue
         x, y, d = result
@@ -134,7 +132,7 @@ def solve_position(t, seen, mic_x, mic_y, standoff, sound_mm_per_ns, cluster_rad
         for m in all_idx:
             if m in (ref, a, b):
                 continue
-            dc = math.sqrt((x - mic_x[m]) ** 2 + (y - mic_y[m]) ** 2 + standoff ** 2)
+            dc = math.sqrt((x - mic_x[m]) ** 2 + (y - mic_y[m]) ** 2 + mic_z[m] ** 2)
             rc = (t[m] - t[ref]) * sound_mm_per_ns
             residual_sum += abs(dc - (d + rc))
             n_check += 1
@@ -167,10 +165,10 @@ def solve_position(t, seen, mic_x, mic_y, standoff, sound_mm_per_ns, cluster_rad
     return best_x, best_y, best_residual, precision, in_radius
 
 
-def all_edges(air_ns, mic_offset_ns):
+def all_edges(air_ns):
     """
-    Liefert je Mic die Liste ALLER Kandidatenflanken (ns, offset-korrigiert).
-    Unterstuetzt beide Telegramm-Formate:
+    Liefert je Mic die Liste ALLER Kandidatenflanken (ns; seit Rev 4.20.0
+    ohne Offset). Unterstuetzt beide Telegramm-Formate:
       verschachtelt  [[0,15200],[820],[],...]  (aktuelle Firmware, 4.10.x)
       flach          [0, 820, null, ...]       (Zwischenstand 4.9)
     """
@@ -182,35 +180,40 @@ def all_edges(air_ns, mic_offset_ns):
             vals = [x for x in v if x is not None]
         else:
             vals = [v]
-        out.append([x - mic_offset_ns[i] for x in sorted(vals)])
+        out.append(sorted(vals))
     return out
 
 
-def first_edges(air_ns, mic_offset_ns):
-    edges = all_edges(air_ns, mic_offset_ns)
+def first_edges(air_ns):
+    edges = all_edges(air_ns)
     seen = [bool(e) for e in edges]
     t = [e[0] if e else 0 for e in edges]
     return t, seen
 
 
 def geometry(cfg):
-    standoff = cfg.get("standoff") or cfg.get("standoff_" + cfg["target"]) \
-        or GEOMETRY[cfg["target"]]["standoff"]
-    half_y = cfg.get("half_y") or GEOMETRY[cfg["target"]]["half_y"]
-    mic_x, mic_y = mic_positions(half_y, cfg.get("half_x") or MIC_HALF_X)
-    return mic_x, mic_y, standoff, half_y
+    return mic_geometry.mic_positions(cfg["layout"], cfg["dist_um"])
+
+
+def sound_mps(shot, cfg):
+    """--temp hat Vorrang, sonst die im Schuss verwendete (sound_act_mps,
+    z.B. bei SET DHT=1), sonst aus der Ersatztemperatur der config."""
+    if not cfg["temp_forced"] and "sound_act_mps" in shot:
+        return float(shot["sound_act_mps"])
+    return mic_geometry.speed_of_sound_mps(cfg["temp_c"])
 
 
 def replay(shot, cfg, rim_fit=None):
-    mic_x, mic_y, standoff, half_y = geometry(cfg)
-    sound_mm_per_ns = cfg["soundspeed"] * 1e-6
+    mic_x, mic_y, mic_z = geometry(cfg)
+    speed = sound_mps(shot, cfg)
+    sound_mm_per_ns = speed * 1e-6
 
-    t, seen = first_edges(shot["air_ns"], cfg["mic_offset_ns"])
+    t, seen = first_edges(shot["air_ns"])
     seen = [s and e for s, e in zip(seen, cfg["mic_enabled"])]
-    result = solve_position(t, seen, mic_x, mic_y, standoff, sound_mm_per_ns, cfg["cluster_radius_mm"])
+    result = solve_position(t, seen, mic_x, mic_y, mic_z, sound_mm_per_ns, cfg["cluster_radius_mm"])
 
-    print(f"seq {shot.get('seq', '?')}  (soundspeed={cfg['soundspeed']:.0f}m/s, "
-          f"target={cfg['target']}, standoff={standoff}mm, half_y={half_y}mm)")
+    print(f"seq {shot.get('seq', '?')}  (c={speed:.2f}m/s, layout={cfg['layout']}, "
+          f"dist_um={cfg['dist_um']})")
     if result is None:
         print("  -> keine Loesung (weniger als 3 Mics oder Geometrie entartet)")
     else:
@@ -257,13 +260,16 @@ def parse_range(text):
 def parse_args():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("logfile", nargs="?", help="Datei mit SHOW-/shot-JSON-Zeilen (Default: stdin)")
-    p.add_argument("--soundspeed", type=float, default=None,
-                   help="Schallgeschwindigkeit in m/s (Default: aus SHOW, sonst 355)")
-    p.add_argument("--target", choices=["steel", "paper"], default=None, help="Ueberschreibt target aus SHOW")
-    p.add_argument("--standoff", type=float, default=None, help="Ueberschreibt Standoff in mm")
-    p.add_argument("--half-y", type=float, default=None, dest="half_y", help="Ueberschreibt Mic-Y-Halbabstand in mm")
-    p.add_argument("--offsets", default=None, help="Mic-Offsets in ns, kommagetrennt, z.B. 0,1588,1588,1588,-1588,-1588")
-    p.add_argument("--cluster-radius", type=float, default=None, dest="cluster_radius_mm", help="Cluster-Radius in mm")
+    p.add_argument("--temp", type=float, default=None,
+                   help="Temperatur in Grad C fuer die Schallgeschwindigkeit (Default: "
+                        "sound_act_mps je Schuss, sonst temp_set_c aus SHOW, sonst 20)")
+    p.add_argument("--layout", choices=sorted(mic_geometry.LAYOUTS), default=None,
+                   help="Mikrofon-Anordnung (Default: mic_layout aus SHOW, sonst angled)")
+    p.add_argument("--dist", default=None,
+                   help="Entfernungskorrekturen DIST0..DIST5 in 0.001mm, kommagetrennt "
+                        "(Default: mic_dist_um aus SHOW)")
+    p.add_argument("--cluster-radius", type=float, default=None, dest="cluster_radius_mm",
+                   help="Cluster-Radius in mm (Default: aus SHOW, sonst 4.0)")
     p.add_argument("--rim", type=float, default=rim_model.R_PHYS_DEFAULT,
                    help="wirksamer akustischer Lochradius in mm fuer den Einzel-Replay (Default 2.25)")
     p.add_argument("--r-phys", type=float, default=rim_model.R_PHYS_DEFAULT, dest="r_phys",
@@ -296,14 +302,12 @@ def main():
     text = open(args.logfile, encoding="utf-8").read() if args.logfile else sys.stdin.read()
 
     cfg = {
-        "soundspeed": args.soundspeed or 355.0,
-        "target": args.target or "paper",
-        "standoff": args.standoff,
-        "half_y": args.half_y,
-        "half_x": None,
-        "mic_offset_ns": [int(v) for v in args.offsets.split(",")] if args.offsets else [0] * 6,
+        "temp_c": args.temp if args.temp is not None else mic_geometry.DEFAULT_TEMP_C,
+        "temp_forced": args.temp is not None,
+        "layout": args.layout or mic_geometry.DEFAULT_LAYOUT,
+        "dist_um": [int(v) for v in args.dist.split(",")] if args.dist else [0] * 6,
         "mic_enabled": [True] * 6,
-        "cluster_radius_mm": args.cluster_radius_mm if args.cluster_radius_mm is not None else 0.2,
+        "cluster_radius_mm": args.cluster_radius_mm if args.cluster_radius_mm is not None else 4.0,
         "rim": args.rim,
     }
 
@@ -332,25 +336,25 @@ def main():
         typ = obj.get("type")
 
         if typ == "config":
-            if args.target is None:
-                cfg["target"] = obj.get("target", cfg["target"])
-            if args.offsets is None and "mic_offset_ns" in obj:
-                cfg["mic_offset_ns"] = obj["mic_offset_ns"]
-            if "mic_enabled" in obj:
-                cfg["mic_enabled"] = [bool(v) for v in obj["mic_enabled"]]
-            if args.cluster_radius_mm is None and "cluster_radius_um" in obj:
-                cfg["cluster_radius_mm"] = obj["cluster_radius_um"] / 1000.0
-            if args.soundspeed is None and "sound_mps" in obj:
-                cfg["soundspeed"] = float(obj["sound_mps"])
-            if "mic_half_x_mm" in obj:
-                cfg["half_x"] = obj["mic_half_x_mm"]
-            for k in ("steel", "paper"):
-                if f"standoff_{k}_mm" in obj:
-                    cfg[f"standoff_{k}"] = obj[f"standoff_{k}_mm"]
+            v = mic_geometry.config_values(obj)
+            if v.get("legacy"):
+                print("# WARNUNG: config vor Firmware Rev 4.20.0 (mic_offset_ns/sound_mps) - "
+                      "Offsets/Schallgeschwindigkeit werden ignoriert, Ergebnis nur bedingt "
+                      "vergleichbar")
+            if args.layout is None and "layout" in v:
+                cfg["layout"] = v["layout"]
+            if args.dist is None and "dist_um" in v:
+                cfg["dist_um"] = v["dist_um"]
+            if args.temp is None and "temp_c" in v:
+                cfg["temp_c"] = v["temp_c"]
+            if "mic_enabled" in v:
+                cfg["mic_enabled"] = v["mic_enabled"]
+            if args.cluster_radius_mm is None and "cluster_radius_mm" in v:
+                cfg["cluster_radius_mm"] = v["cluster_radius_mm"]
             cfg["paper_auto"] = bool(obj.get("paper_auto", 1))
             cfg["paper_trigger"] = obj.get("paper_trigger", "piezo")
-            print(f"# config aus SHOW uebernommen: target={cfg['target']} "
-                  f"soundspeed={cfg['soundspeed']:.0f} mic_offset_ns={cfg['mic_offset_ns']} "
+            print(f"# config aus SHOW uebernommen: layout={cfg['layout']} "
+                  f"dist_um={cfg['dist_um']} temp_c={cfg['temp_c']:.1f} "
                   f"paper_auto={int(cfg['paper_auto'])} paper_trigger={cfg['paper_trigger']}")
             continue
 
@@ -361,8 +365,10 @@ def main():
         if typ in ("shot", "reject"):
             if obj.get("synthetic"):
                 continue          # TESTSHOOT: kein echtes Loch
+            if obj.get("front"):
+                continue          # Frontplatte (Rev 4.19.0): kein Loch in der Scheibe
             if typ == "shot" and "air_ns" in obj:
-                edges = all_edges(obj["air_ns"], cfg["mic_offset_ns"])
+                edges = all_edges(obj["air_ns"])
                 edges = [e if en else [] for e, en in zip(edges, cfg["mic_enabled"])]
                 shots.append((obj, dict(cfg)))
                 current.append((obj.get("seq"), edges))
@@ -376,8 +382,10 @@ def main():
         print("Keine auswertbaren shot-Telegramme gefunden.")
         return
 
-    mic_x, mic_y, standoff, _ = geometry(cfg)
-    geo = rim_model.Geo(mic_x, mic_y, standoff, cfg["soundspeed"] * 1e-6)
+    # Lochrand-Fit ueber alle Scheiben mit EINER Schallgeschwindigkeit: die
+    # des letzten Schusses (bzw. --temp)
+    mic_x, mic_y, mic_z = geometry(cfg)
+    geo = rim_model.Geo(mic_x, mic_y, mic_z, sound_mps(shots[-1][0], cfg) * 1e-6)
     use_overlap = not args.no_overlap
 
     multi = [len(sh) for sh in sheets if len(sh) > 1]

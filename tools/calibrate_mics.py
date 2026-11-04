@@ -1,86 +1,71 @@
 #!/usr/bin/env python3
 """
-Offline-Kalibrierung: sucht per Grid-Search ueber Mikrofon-Positions-
-Justage (dx,dy,dz je Mikrofon) UND Schallgeschwindigkeit diejenige
-Kombination, die den Rest-Fehler ueber eine Reihe echter Schuesse minimiert.
+Offline-Kalibrierung (Stand Firmware Rev 4.20.0): sucht je Mikrofon die
+Entfernungskorrektur DIST<i> (0.001 mm entlang der Linie Mic <->
+Scheibenmitte, siehe applyMicGeometry() bzw. mic_geometry.py), die den
+Fehler ueber eine Reihe echter Schuesse minimiert - dasselbe Modell wie
+CAL START auf dem Geraet, aber mit feinerem Raster, beliebig vielen
+Schuessen und optional gegen vermessene Trefferpositionen (--truth).
 
 Nutzung:
-    python calibrate_mics.py shots.txt --mics 6
-    python calibrate_mics.py shots.txt --mics 4
+    python calibrate_mics.py shots.txt
+    python calibrate_mics.py shots.txt --truth truth.txt --mics 4
 
-shots.txt: Konsolen-Ausgabe des ESP32 (SHOW-Zeile + "shot"-Zeilen, z.B. per
-Copy-Paste aus PuTTY), Firmware Rev >= 4.9 (flaches air_ns-Array, siehe
-schiessstand_firmware.ino Rev-4.9-Hinweis). Braucht mindestens 3 (--mics 4)
-bzw. 3 (--mics 6) erfasste Mikrofone pro Schuss, mehr Schuesse UND mehr
-Streuung der Trefferpositionen verbessern die Identifizierbarkeit deutlich -
-mit nur ~10 Schuessen ist das Ergebnis eine grobe Naeherung, kein exaktes
-Messergebnis (siehe Kommentar zu Freiheitsgraden/Walk-Error weiter unten).
+shots.txt: Konsolen-/TCP-Ausgabe des ESP32 (SHOW-Zeile + "shot"-Zeilen).
+Die SHOW-Zeile liefert Mikrofon-Anordnung (mic_layout) und Ersatztemperatur
+(temp_set_c); die Schallgeschwindigkeit je Schuss kommt aus sound_act_mps
+(z.B. bei SET DHT=1), sofern --temp nicht angegeben ist. Ausgewertet wird je
+Mikrofon die erste Flanke aus air_ns (verschachteltes oder flaches Format);
+Frontplatten- (front) und TESTSHOOT-Schuesse (synthetic) werden ignoriert.
 
---mics 4: nutzt nur AIR0-AIR3 (die 4 Eck-Mikrofone) - fuer den Fall, dass
-AIR4/AIR5 (gemeinsamer IC, siehe Firmware-Historie) als unzuverlaessig
-ausgeschlossen werden sollen.
---mics 6: nutzt alle 6 Mikrofone.
+Modell und Freiheitsgrade:
+- Je Mikrofon EINE Korrektur entlang seiner Linie zur Scheibenmitte, die
+  Richtung bleibt fest. Ein zusaetzlicher Timing-Offset ist nahe der Mitte
+  davon nicht unterscheidbar (1 mm ~ 2,9 us) und wird daher nicht gesucht.
+- DIST0 bleibt 0 (Bezug, wie in der Firmware).
+- Die Schallgeschwindigkeit wird NICHT gefittet (nur aus der Temperatur).
+- Unterschied zur Firmware: ohne --truth wird der Rest-Fehler der besten
+  Dreier-Kombination OHNE Kugeldurchmesser-Korrektur (BSHIFTPCT) minimiert.
 
-WICHTIG (Walk-Error): Die Mikrofon-Frontends sind Komparatoren mit fester
-Schwellspannung - ein schwaecheres (weiter entferntes) Signal ueberschreitet
-dieselbe Schwelle spaeter als ein starkes. Dieser Fehler ist AMPLITUDEN-,
-nicht positionsabhaengig und kann durch KEINE Kombination aus Mikrofon-
-Position/Timing-Offset/Schallgeschwindigkeit exakt wegkalibriert werden -
-das Ergebnis dieses Skripts ist bestenfalls die beste ERKLAERBARE Naeherung
-innerhalb des durchsuchten Bereichs, kein physikalisch exaktes Messergebnis.
+--mics 4: nur AIR0-AIR3 (Eck-Mikrofone), --mics 6: alle.
 
-Ausgabe: pro Mikrofon der gefundene (dx,dy,dz)-Versatz in mm + fertige
-SET-Befehle (SET MPOSX/MPOSY/MPOSZ<i>, SET SOUNDSPEED) zum Einspielen in die
-Firmware (Rev >= 4.10, siehe cfg.micPosOffsetXUm/YUm/ZUm).
+--truth FILE (optional): vermessene Trefferpositionen in mm, eine Zeile je
+verwertbarem Schuss in chronologischer Reihenfolge (nach "ts"), Format "x,y"
+oder "idx: x,y". Dann wird der Abstand zwischen berechneter und echter
+Position minimiert statt der internen Konsistenz.
 
---truth FILE (OPTIONAL): reale, vermessene Trefferpositionen je Schuss, eine
-Zeile pro Schuss in mm, in der EXAKT GLEICHEN Reihenfolge wie die Schuesse
-chronologisch (nach "ts") im Log auftreten. Format je Zeile: "x,y" oder
-"idx: x,y" (das "idx:"-Praefix wird ignoriert, erlaubt direktes Copy-Paste
-einer nummerierten Liste). Ohne --truth optimiert das Skript wie bisher
-gegen die INTERNE Konsistenz der Mikrofon-Kombinationen (Rest-Fehler
-zwischen unabhaengigen Loesungen) - das findet zwar einen Kompromiss, weiss
-aber nicht, ob dieser Kompromiss tatsaechlich nah an der Wahrheit liegt. Mit
---truth wird stattdessen DIREKT der Abstand zwischen berechneter und echter
-Position minimiert - deutlich aussagekraeftiger, aber eben nur nutzbar, wenn
-zu jedem Kalibrier-Schuss eine echte Messung vorliegt. Fuer eine spaetere
-Verifizierung (ohne vermessene Positionen) bleibt der interne Modus nutzbar.
-Anzahl der Zeilen in FILE muss exakt zur Anzahl verwertbarer Schuesse im Log
-passen (>=3 erfasste Mikrofone) - bei Abweichung bricht das Skript ab, das
-ist meist ein Hinweis auf uebrig gebliebene/doppelte Telegramme im Log.
+Ausgabe: DIST0..DIST5 und fertige Befehle (SET DIST<i>=... bzw. eine
+CAL IMPORT-Zeile).
 """
 
 import argparse
 import itertools
 import json
+import math
 import sys
 import time
 
 import numpy as np
 
-MIC_HALF_X = 115.0
-GEOMETRY = {
-    "steel": {"half_y": 100.0, "standoff": 30.0},
-    "paper": {"half_y": 85.0, "standoff": 28.0},
-}
-# Reihenfolge wie in der Firmware: 0=links unten 1=rechts unten 2=links oben
-# 3=rechts oben 4=links mitte 5=rechts mitte
-Y_SIGN = np.array([-1.0, -1.0, +1.0, +1.0, 0.0, 0.0])
-X_SIGN = np.array([-1.0, +1.0, -1.0, +1.0, -1.0, +1.0])
+import mic_geometry
 
 
 # ---------------------------------------------------------------------------
-# Log-Parsing (SHOW config + "shot"-Zeilen, Firmware Rev >= 4.9 Format)
+# Log-Parsing
 # ---------------------------------------------------------------------------
+
+def first_edge(v):
+    """air_ns-Eintrag eines Mics (Liste, Zahl oder None) -> erste Flanke oder None."""
+    if v is None:
+        return None
+    if isinstance(v, list):
+        vals = [x for x in v if x is not None]
+        return float(min(vals)) if vals else None
+    return float(v)
+
 
 def parse_log(text):
-    # Akzeptiert sowohl normale "shot"-Telegramme als auch die "calshot"-
-    # Zeilen, die CAL START seit Firmware Rev 4.11 am Ende einer Kalibrierung
-    # ausgibt (sendCalRawDump() in schiessstand_firmware.ino) - beide tragen
-    # air_ns im selben flachen Format, "calshot" nutzt "idx" statt "seq".
-    # Damit laesst sich der komplette CAL-START-Output 1:1 hier einspeisen.
-    cfg = None
-    shots = []
+    cfg, shots = {}, []
     for line in text.splitlines():
         line = line.strip()
         if not line.startswith("{"):
@@ -89,22 +74,27 @@ def parse_log(text):
             obj = json.loads(line)
         except json.JSONDecodeError:
             continue
-        if obj.get("type") == "config":
-            cfg = obj
-        elif obj.get("type") in ("shot", "calshot"):
-            air_ns = obj.get("air_ns")
-            if air_ns is None or len(air_ns) != 6:
+        typ = obj.get("type")
+        if typ == "config":
+            cfg = mic_geometry.config_values(obj)
+        elif typ in ("shot", "calshot"):
+            if obj.get("front") or obj.get("synthetic"):
                 continue
-            seen = [v is not None for v in air_ns]
-            t = [float(v) if v is not None else 0.0 for v in air_ns]
-            seq = obj.get("seq", obj.get("idx"))
-            shots.append({"seq": seq, "ts": obj.get("ts", 0), "t": t, "seen": seen})
+            air_ns = obj.get("air_ns")
+            if air_ns is None or len(air_ns) != mic_geometry.NUM_AIR:
+                continue
+            edges = [first_edge(v) for v in air_ns]
+            shots.append({
+                "seq": obj.get("seq", obj.get("idx")),
+                "ts": obj.get("ts", 0),
+                "t": [e if e is not None else 0.0 for e in edges],
+                "seen": [e is not None for e in edges],
+                "sound_mps": obj.get("sound_act_mps"),
+            })
     return cfg, shots
 
 
 def parse_truth(text):
-    """Eine (x_mm,y_mm)-Zeile je Schuss, optional mit "idx:"-Praefix (siehe
-    Modul-Docstring). Leere Zeilen werden uebersprungen."""
     truth = []
     for line in text.splitlines():
         line = line.strip()
@@ -122,25 +112,23 @@ def parse_truth(text):
 
 
 # ---------------------------------------------------------------------------
-# Vektorisierte Trilateration: alle Groessen (Xr,Yr,Zr,...) duerfen Skalare
-# ODER numpy-Arrays gleicher Broadcast-Form sein - wird zum Absuchen eines
-# Positions-Grids fuer EIN Mikrofon genutzt (das gesuchte Mikrofon bekommt
-# ein Array der Grid-Kandidaten, alle anderen bleiben Skalare; numpy
-# broadcastet automatisch in die passende Form).
+# Vektorisierte Trilateration wie solveAirPair() (eigenes z je Mic). Jede
+# Groesse darf Skalar oder numpy-Array sein - damit wird das Raster EINES
+# Mikrofons auf einmal ausgewertet.
 # ---------------------------------------------------------------------------
 
-def solve_pair_vec(Xr, Yr, Zr, Xa, Ya, Za, Xb, Yb, Zb, tr, ta, tb, sound_mm_per_ns):
-    ra = (ta - tr) * sound_mm_per_ns
-    rb = (tb - tr) * sound_mm_per_ns
+def solve_pair_vec(Xr, Yr, Zr, Xa, Ya, Za, Xb, Yb, Zb, tr, ta, tb, c):
+    ra = (ta - tr) * c
+    rb = (tb - tr) * c
+    Kr = Xr**2 + Yr**2 + Zr**2
     A1 = 2 * (Xa - Xr); B1 = 2 * (Ya - Yr); C1 = 2 * ra
-    D1 = (Xa**2 + Ya**2 + Za**2) - (Xr**2 + Yr**2 + Zr**2) - ra**2
+    D1 = (Xa**2 + Ya**2 + Za**2) - Kr - ra**2
     A2 = 2 * (Xb - Xr); B2 = 2 * (Yb - Yr); C2 = 2 * rb
-    D2 = (Xb**2 + Yb**2 + Zb**2) - (Xr**2 + Yr**2 + Zr**2) - rb**2
+    D2 = (Xb**2 + Yb**2 + Zb**2) - Kr - rb**2
 
     det = A1 * B2 - A2 * B1
     ok = np.abs(det) > 1e-6
     det_s = np.where(ok, det, 1.0)
-
     x0 = (D1 * B2 - D2 * B1) / det_s
     x1 = (C2 * B1 - C1 * B2) / det_s
     y0 = (A1 * D2 - A2 * D1) / det_s
@@ -155,161 +143,215 @@ def solve_pair_vec(Xr, Yr, Zr, Xa, Ya, Za, Xb, Yb, Zb, tr, ta, tb, sound_mm_per_
     qa_small = np.abs(qa) < 1e-6
     qa_s = np.where(qa_small, 1.0, qa)
     disc = qb**2 - 4.0 * qa * qc
-    disc_ok = disc >= 0.0
     sq = np.sqrt(np.clip(disc, 0.0, None))
     d_plus = (-qb + sq) / (2.0 * qa_s)
     d_minus = (-qb - sq) / (2.0 * qa_s)
     pick_plus = (d_plus > 0) & ((d_minus <= 0) | (d_plus < d_minus))
     d_quad = np.where(pick_plus, d_plus, d_minus)
-    d_quad_ok = disc_ok & ((d_plus > 0) | (d_minus > 0)) & ~qa_small
+    d_quad_ok = (disc >= 0.0) & ((d_plus > 0) | (d_minus > 0)) & ~qa_small
 
     qb_small = np.abs(qb) < 1e-6
-    qb_s = np.where(qb_small, 1.0, qb)
-    d_lin = -qc / qb_s
+    d_lin = -qc / np.where(qb_small, 1.0, qb)
     d_lin_ok = qa_small & ~qb_small & (d_lin > 0)
 
     d = np.where(qa_small, d_lin, d_quad)
     ok = ok & np.where(qa_small, d_lin_ok, d_quad_ok)
-
-    x = x0 + x1 * d
-    y = y0 + y1 * d
-    return x, y, d, ok
-
-
-def total_cost(shots, trios_per_shot, X, Y, Z, sound_mm_per_ns, truth=None):
-    """X,Y,Z: (n_mics,) Arrays, JEDES Element darf Skalar ODER ein (G,)-Array
-    sein (numpy broadcastet automatisch) - liefert (G,) Kosten-Array (oder
-    Skalar, falls kein Element ein Array ist).
-
-    Je Schuss wird - wie im echten Firmware-Betrieb - die Trio-Kombination
-    mit dem kleinsten INTERNEN Rest-Fehler gewaehlt (das Auswahlkriterium
-    aendert sich bewusst NICHT durch --truth, sonst waere die Kalibrierung
-    unrealistisch optimistisch - im echten Einsatz steht ja auch keine
-    Ground-Truth zur Trio-Auswahl zur Verfuegung). Nur die KOSTEN, die
-    daraus fuer die Optimierung entstehen, unterscheiden sich: ohne truth
-    der interne Rest-Fehler selbst, mit truth der Abstand der so gewaehlten
-    Loesung zur echten Position (siehe Modul-Docstring)."""
-    total = None
-    for i, (shot, trios) in enumerate(zip(shots, trios_per_shot)):
-        t = shot["t"]
-        best_res = best_x = best_y = None
-        for (ref, a, b, others) in trios:
-            x, y, d, ok = solve_pair_vec(
-                X[ref], Y[ref], Z[ref], X[a], Y[a], Z[a], X[b], Y[b], Z[b],
-                t[ref], t[a], t[b], sound_mm_per_ns)
-            res_sum = np.zeros_like(x) if hasattr(x, "shape") else 0.0
-            n = 0
-            for m in others:
-                dc = np.sqrt((x - X[m])**2 + (y - Y[m])**2 + Z[m]**2)
-                rc = (t[m] - t[ref]) * sound_mm_per_ns
-                res_sum = res_sum + np.abs(dc - (d + rc))
-                n += 1
-            residual = res_sum / n if n else np.zeros_like(x)
-            residual = np.where(ok, residual, 1e6)
-            if best_res is None:
-                best_res, best_x, best_y = residual, x, y
-            else:
-                take = residual < best_res
-                best_x = np.where(take, x, best_x)
-                best_y = np.where(take, y, best_y)
-                best_res = np.where(take, residual, best_res)
-
-        if best_res is None:
-            shot_cost = 1e6
-        elif truth is not None and truth[i] is not None:
-            tx, ty = truth[i]
-            shot_cost = np.sqrt((best_x - tx)**2 + (best_y - ty)**2)
-            shot_cost = np.where(best_res >= 1e6, 1e6, shot_cost)
-        else:
-            shot_cost = best_res
-        total = shot_cost if total is None else total + shot_cost
-    return total
+    return x0 + x1 * d, y0 + y1 * d, d, ok
 
 
 def build_trios(shots, mic_idx):
-    """Fuer jeden Schuss: alle loesbaren 3er-Kombinationen der erfassten
-    Mikrofone (ref = kleinste Zeit), je mit der Liste der uebrigen (Kontroll-)
-    Mikrofone - unabhaengig von der Geometrie, also nur einmal berechnet."""
-    trios_per_shot = []
+    """Je Schuss alle Dreier-Kombinationen (ref = kleinste Zeit) samt der
+    uebrigen Kontroll-Mics - unabhaengig von der Geometrie."""
+    out = []
     for shot in shots:
         seen_idx = [i for i in mic_idx if shot["seen"][i]]
         trios = []
-        if len(seen_idx) >= 3:
-            for i0, i1, i2 in itertools.combinations(seen_idx, 3):
-                trio = [i0, i1, i2]
-                ref = min(trio, key=lambda k: shot["t"][k])
-                a, b = [k for k in trio if k != ref]
-                others = [k for k in seen_idx if k not in (ref, a, b)]
-                trios.append((ref, a, b, others))
-        trios_per_shot.append(trios)
-    return trios_per_shot
+        for trio in itertools.combinations(seen_idx, 3):
+            ref = min(trio, key=lambda k: shot["t"][k])
+            a, b = [k for k in trio if k != ref]
+            others = [k for k in seen_idx if k not in (ref, a, b)]
+            trios.append((ref, a, b, others))
+        out.append(trios)
+    return out
 
 
-def make_grid(rng_mm, step_mm):
-    vals = np.arange(-rng_mm, rng_mm + step_mm / 2, step_mm)
-    gx, gy, gz = np.meshgrid(vals, vals, vals, indexing="ij")
-    return gx.ravel(), gy.ravel(), gz.ravel()
+def total_cost(shots, trios_per_shot, X, Y, Z, truth=None):
+    """Summe ueber alle Schuesse: Rest-Fehler der besten Dreier-Kombination
+    (wie solveAirPosition()), mit --truth der Abstand dieser Loesung zur
+    echten Position. X/Y/Z: je Mic Skalar oder (G,)-Array."""
+    total = 0.0
+    for i, (shot, trios) in enumerate(zip(shots, trios_per_shot)):
+        t, c = shot["t"], shot["c"]
+        best_res = best_x = best_y = None
+        for ref, a, b, others in trios:
+            x, y, d, ok = solve_pair_vec(X[ref], Y[ref], Z[ref], X[a], Y[a], Z[a],
+                                         X[b], Y[b], Z[b], t[ref], t[a], t[b], c)
+            res = 0.0
+            for m in others:
+                dc = np.sqrt((x - X[m])**2 + (y - Y[m])**2 + Z[m]**2)
+                res = res + np.abs(dc - (d + (t[m] - t[ref]) * c))
+            res = res / len(others) if others else np.zeros_like(x)
+            res = np.where(ok, res, 1e6)
+            if best_res is None:
+                best_res, best_x, best_y = res, x, y
+            else:
+                take = res < best_res
+                best_x = np.where(take, x, best_x)
+                best_y = np.where(take, y, best_y)
+                best_res = np.where(take, res, best_res)
+        if best_res is None:
+            total = total + 1e6
+        elif truth is not None:
+            tx, ty = truth[i]
+            err = np.sqrt((best_x - tx)**2 + (best_y - ty)**2)
+            total = total + np.where(best_res >= 1e6, 1e6, err)
+        else:
+            total = total + best_res
+    return total
 
 
-def run_calibration(shots, mic_idx, mic_x_nom, mic_y_nom, base_z,
-                     pos_range_mm, pos_step_mm, speed_lo, speed_hi, speed_step,
-                     passes, truth=None):
-    n_mics = 6
-    label = "Positions-Fehler (gegen echte Messwerte)" if truth is not None else "Rest-Fehler (interne Konsistenz)"
-    # aktuelle beste Position/Geschwindigkeit (float, mm bzw. m/s)
-    X = np.array(mic_x_nom, dtype=float)
-    Y = np.array(mic_y_nom, dtype=float)
-    Z = np.full(n_mics, base_z, dtype=float)
-    speed = 345.0
-    sound_mm_per_ns = speed * 1e-6
+def scaled(nom, dist_um):
+    """Position eines Mics (Skalar oder Array von dist_um), wie applyMicGeometry()."""
+    x, y, z = nom
+    r = math.sqrt(x * x + y * y + z * z)
+    f = 1.0 + np.asarray(dist_um, dtype=float) / 1000.0 / r
+    return x * f, y * f, z * f
 
-    trios_per_shot = build_trios(shots, mic_idx)
 
-    gx, gy, gz = make_grid(pos_range_mm, pos_step_mm)
-    speed_grid = np.arange(speed_lo, speed_hi + speed_step / 2, speed_step)
-    print(f"Grid je Mikrofon: {len(gx)} Punkte "
-          f"({int(round(2*pos_range_mm/pos_step_mm))+1} pro Achse), "
-          f"Geschwindigkeits-Sweep: {len(speed_grid)} Punkte")
+def start_positions(shots, trios, X, Y, Z):
+    """Lage je Schuss aus der besten Dreier-Kombination (Startwert)."""
+    out = []
+    for shot, tr in zip(shots, trios):
+        t, c = shot["t"], shot["c"]
+        best = None
+        for ref, a, b, others in tr:
+            x, y, d, ok = solve_pair_vec(X[ref], Y[ref], Z[ref], X[a], Y[a], Z[a],
+                                         X[b], Y[b], Z[b], t[ref], t[a], t[b], c)
+            if not ok:
+                continue
+            res = sum(abs(math.sqrt((x - X[m])**2 + (y - Y[m])**2 + Z[m]**2)
+                          - (d + (t[m] - t[ref]) * c)) for m in others)
+            if best is None or res < best[0]:
+                best = (res, float(x), float(y))
+        out.append((best[1], best[2]) if best else (0.0, 0.0))
+    return out
 
-    def cost_scalar(Xc, Yc, Zc, speed_mps):
-        return float(total_cost(shots, trios_per_shot, Xc, Yc, Zc, speed_mps * 1e-6, truth))
 
-    baseline_cost = cost_scalar(X, Y, Z, speed)
-    print(f"Baseline (Nominal-Geometrie, {speed:.1f} m/s): "
-          f"Summe {label} = {baseline_cost:.3f} mm ueber {len(shots)} Schuesse")
+def joint_fit(shots, mic_idx, layout, truth, iters=30):
+    """Gemeinsame Ausgleichsrechnung (Gauss-Newton mit Daempfung): je Schuss
+    Lage x/y (bei --truth fest) und Startzeit s0, dazu DIST1..DIST5 (DIST0 =
+    Bezug). Residuum je Mic und Schuss: |P - M_i(dist_i)| - (s0 + c*t).
+    Glatter als die Suche je Mikrofon, die bei der internen Konsistenz in
+    Nebenminima haengen bleibt. Liefert dist in 0.001mm und den RMS-Rest in mm."""
+    nom = [np.array(p, dtype=float) for p in mic_geometry.LAYOUTS[layout]]
+    unit = [p / np.linalg.norm(p) for p in nom]
+    free_d = [i for i in mic_idx if i != 0]
+    ns = len(shots)
+    fix_xy = truth is not None
 
-    t0 = time.time()
-    prev_cost = baseline_cost
+    X0, Y0, Z0 = mic_geometry.mic_positions(layout)
+    start = truth if fix_xy else start_positions(shots, build_trios(shots, mic_idx), X0, Y0, Z0)
+
+    # Parametervektor: [x_j, y_j]* (ohne truth), s0_j*, dist_k* (mm)
+    nxy = 0 if fix_xy else 2 * ns
+    par = np.zeros(nxy + ns + len(free_d))
+    if not fix_xy:
+        par[0:nxy:2] = [p[0] for p in start]
+        par[1:nxy:2] = [p[1] for p in start]
+    obs = [(j, i) for j, s in enumerate(shots) for i in mic_idx if s["seen"][i]]
+
+    def residuals(pv):
+        d = np.zeros(mic_geometry.NUM_AIR)
+        d[free_d] = pv[nxy + ns:]
+        r = np.empty(len(obs))
+        J = np.zeros((len(obs), len(pv)))
+        for k, (j, i) in enumerate(obs):
+            s = shots[j]
+            px, py = (start[j] if fix_xy else (pv[2 * j], pv[2 * j + 1]))
+            m = nom[i] + d[i] * unit[i]
+            v = np.array([px, py, 0.0]) - m
+            D = float(np.linalg.norm(v))
+            r[k] = D - (pv[nxy + j] + s["c"] * s["t"][i])
+            if not fix_xy:
+                J[k, 2 * j] = v[0] / D
+                J[k, 2 * j + 1] = v[1] / D
+            J[k, nxy + j] = -1.0
+            if i in free_d:
+                J[k, nxy + ns + free_d.index(i)] = -float(v @ unit[i]) / D
+        return r, J
+
+    # s0 je Schuss passend zum Start initialisieren
+    r, _ = residuals(par)
+    for j in range(ns):
+        ks = [k for k, (jj, _) in enumerate(obs) if jj == j]
+        par[nxy + j] = np.mean(r[ks])
+    lam = 1e-3
+    r, J = residuals(par)
+    cost = float(r @ r)
+    for _ in range(iters):
+        A = J.T @ J
+        g = J.T @ r
+        step = np.linalg.solve(A + lam * np.diag(np.diag(A) + 1e-12), -g)
+        cand = par + step
+        rc, Jc = residuals(cand)
+        cc = float(rc @ rc)
+        if cc < cost:
+            par, r, J, cost, lam = cand, rc, Jc, cc, lam * 0.3
+            if np.max(np.abs(step)) < 1e-6:
+                break
+        else:
+            lam *= 10.0
+    dist = np.zeros(mic_geometry.NUM_AIR)
+    dist[free_d] = par[nxy + ns:] * 1000.0
+    dist = np.clip(dist, -mic_geometry.DIST_MAX_UM, mic_geometry.DIST_MAX_UM)
+    return dist, math.sqrt(cost / len(obs))
+
+
+def consistency(shots, mic_idx, layout, dist):
+    """Rest-Fehler-Summe wie solveAirPosition() (ohne BSHIFT) fuer dist."""
+    X, Y, Z = mic_geometry.mic_positions(layout, list(dist))
+    return float(total_cost(shots, build_trios(shots, mic_idx), X, Y, Z))
+
+
+def calibrate(shots, mic_idx, layout, truth, step_um, passes):
+    nom = mic_geometry.LAYOUTS[layout]
+    n = mic_geometry.NUM_AIR
+    dist = np.zeros(n)
+    trios = build_trios(shots, mic_idx)
+    grid = np.arange(-mic_geometry.DIST_MAX_UM, mic_geometry.DIST_MAX_UM + step_um / 2, step_um)
+
+    def geometry(d):
+        X, Y, Z = [None] * n, [None] * n, [None] * n
+        for i in range(n):
+            X[i], Y[i], Z[i] = scaled(nom[i], d[i])
+        return X, Y, Z
+
+    def cost(d):
+        X, Y, Z = geometry(d)
+        return float(total_cost(shots, trios, X, Y, Z, truth))
+
+    base = cost(dist)
+    label = "Positions-Fehler (gegen Messwerte)" if truth is not None else "Rest-Fehler (interne Konsistenz)"
+    print(f"Raster je Mikrofon: {len(grid)} Werte ({step_um:.0f} um Schritt, +-{mic_geometry.DIST_MAX_UM} um)")
+    print(f"Ausgangslage (alle DIST=0): Summe {label} = {base:.3f} mm ueber {len(shots)} Schuesse")
+
+    t0, prev = time.time(), base
     for p in range(passes):
         for m in mic_idx:
-            Xg = X.copy().astype(object)
-            Yg = Y.copy().astype(object)
-            Zg = Z.copy().astype(object)
-            Xg[m] = mic_x_nom[m] + gx
-            Yg[m] = mic_y_nom[m] + gy
-            Zg[m] = base_z + gz
-            costs = total_cost(shots, trios_per_shot, Xg, Yg, Zg, sound_mm_per_ns, truth)
-            best = int(np.argmin(costs))
-            X[m] = mic_x_nom[m] + gx[best]
-            Y[m] = mic_y_nom[m] + gy[best]
-            Z[m] = base_z + gz[best]
-
-        speed_costs = np.array([cost_scalar(X, Y, Z, s) for s in speed_grid])
-        best_s = int(np.argmin(speed_costs))
-        speed = float(speed_grid[best_s])
-        sound_mm_per_ns = speed * 1e-6
-
-        cur_cost = cost_scalar(X, Y, Z, speed)
-        print(f"Runde {p+1}/{passes}: Summe {label} = {cur_cost:.3f} mm, "
-              f"v = {speed:.1f} m/s  ({time.time()-t0:.1f}s seit Start)")
-        if abs(prev_cost - cur_cost) < 1e-4:
-            print("Konvergiert (keine Verbesserung mehr) - breche fruehzeitig ab.")
+            if m == 0:
+                continue                      # DIST0 = Bezug, wie in der Firmware
+            X, Y, Z = geometry(dist)
+            X[m], Y[m], Z[m] = scaled(nom[m], grid)
+            costs = total_cost(shots, trios, X, Y, Z, truth)
+            dist[m] = grid[int(np.argmin(costs))]
+        cur = cost(dist)
+        print(f"Runde {p + 1}/{passes}: Summe {label} = {cur:.3f} mm  "
+              f"({time.time() - t0:.1f}s)")
+        if abs(prev - cur) < 1e-4:
+            print("Konvergiert.")
             break
-        prev_cost = cur_cost
-
-    elapsed = time.time() - t0
-    final_cost = cost_scalar(X, Y, Z, speed)
-    return X, Y, Z, speed, baseline_cost, final_cost, elapsed
+        prev = cur
+    return dist, base, cost(dist), label
 
 
 def main():
@@ -317,102 +359,78 @@ def main():
     p.add_argument("logfile", nargs="?", help="Datei mit SHOW-/shot-JSON-Zeilen (Default: stdin)")
     p.add_argument("--mics", type=int, choices=[4, 6], default=6,
                    help="4 = nur AIR0-AIR3, 6 = alle Mikrofone (Default 6)")
-    p.add_argument("--target", choices=["steel", "paper"], default=None, help="Ueberschreibt target aus SHOW")
-    p.add_argument("--standoff", type=float, default=None, help="Basis-Standoff in mm (Default aus SHOW/Zielmodus)")
-    p.add_argument("--pos-range", type=float, default=3.0, help="Positions-Suchbereich +-mm je Achse (Default 3.0)")
-    p.add_argument("--pos-step", type=float, default=0.1, help="Positions-Schrittweite in mm (Default 0.1)")
-    p.add_argument("--speed-min", type=float, default=335.0, help="Min. Schallgeschwindigkeit m/s (Default 335)")
-    p.add_argument("--speed-max", type=float, default=355.0, help="Max. Schallgeschwindigkeit m/s (Default 355)")
-    p.add_argument("--speed-step", type=float, default=0.5, help="Schallgeschwindigkeits-Schrittweite (Default 0.5)")
-    p.add_argument("--passes", type=int, default=5, help="Anzahl Kalibrier-Runden (Default 5)")
-    p.add_argument("--truth", default=None,
-                   help="OPTIONAL: Datei mit echten, vermessenen Trefferpositionen (mm), "
-                        "eine Zeile je Schuss in chronologischer Reihenfolge (siehe Modul-Docstring)")
+    p.add_argument("--layout", choices=sorted(mic_geometry.LAYOUTS), default=None,
+                   help="Mikrofon-Anordnung (Default: mic_layout aus SHOW, sonst angled)")
+    p.add_argument("--temp", type=float, default=None,
+                   help="Temperatur in Grad C fuer alle Schuesse (Default: sound_act_mps je "
+                        "Schuss, sonst temp_set_c aus SHOW, sonst 20)")
+    p.add_argument("--method", choices=["fit", "grid"], default="fit",
+                   help="fit = gemeinsame Ausgleichsrechnung (Default), grid = Rastersuche je "
+                        "Mikrofon wie CAL START (kann in Nebenminima haengen bleiben)")
+    p.add_argument("--step", type=float, default=50.0,
+                   help="nur grid: Rasterweite in 0.001mm (Default 50)")
+    p.add_argument("--passes", type=int, default=5, help="nur grid: Anzahl Runden (Default 5)")
+    p.add_argument("--truth", default=None, help="vermessene Trefferpositionen (siehe oben)")
     args = p.parse_args()
 
     text = open(args.logfile, encoding="utf-8").read() if args.logfile else sys.stdin.read()
     cfg, shots = parse_log(text)
+    if cfg.get("legacy"):
+        print("WARNUNG: config vor Firmware Rev 4.20.0 - Offsets/Schallgeschwindigkeit "
+              "darin werden ignoriert.")
 
-    mic_idx = list(range(4)) if args.mics == 4 else list(range(6))
-    usable = [s for s in shots if sum(1 for i in mic_idx if s["seen"][i]) >= 3]
-    # Chronologisch sortieren (ts, stabil) - insbesondere fuer --truth wichtig,
-    # da die Truth-Datei in Schuss-/Feuerreihenfolge vorliegt, waehrend die
-    # Reihenfolge im Log (Copy-Paste, mehrere Sessions) das nicht garantiert.
-    usable.sort(key=lambda s: s["ts"])
-    print(f"{len(shots)} Schuss-Telegramme gefunden, {len(usable)} davon mit "
-          f">=3 erfassten Mikrofonen aus AIR0-{mic_idx[-1]}.")
+    layout = args.layout or cfg.get("layout", mic_geometry.DEFAULT_LAYOUT)
+    temp_c = args.temp if args.temp is not None else cfg.get("temp_c", mic_geometry.DEFAULT_TEMP_C)
+    enabled = cfg.get("mic_enabled", [True] * mic_geometry.NUM_AIR)
+    mic_idx = [i for i in (range(4) if args.mics == 4 else range(6)) if enabled[i]]
+
+    for s in shots:
+        mps = s["sound_mps"] if (args.temp is None and s["sound_mps"]) else \
+            mic_geometry.speed_of_sound_mps(temp_c)
+        s["c"] = mps * 1e-6
+    usable = sorted((s for s in shots if sum(s["seen"][i] for i in mic_idx) >= 4),
+                    key=lambda s: s["ts"])
+    print(f"{len(shots)} Schuss-Telegramme, {len(usable)} mit >=4 Mikrofonen "
+          f"(ohne Kontroll-Mic kein Rest-Fehler). Anordnung={layout}, Mics={mic_idx}")
     if len(usable) < 3:
-        print("Zu wenige verwertbare Schuesse (<3) - Abbruch.")
+        print("Zu wenige verwertbare Schuesse - Abbruch.")
         return
     if len(usable) < 10:
-        print(f"WARNUNG: nur {len(usable)} statt der empfohlenen >=10 Schuesse - "
-              f"Ergebnis entsprechend unsicherer.")
+        print(f"WARNUNG: nur {len(usable)} Schuesse - Ergebnis entsprechend unsicher.")
 
     truth = None
     if args.truth:
-        truth_text = open(args.truth, encoding="utf-8").read()
-        truth = parse_truth(truth_text)
+        truth = parse_truth(open(args.truth, encoding="utf-8").read())
         if len(truth) != len(usable):
-            print(f"FEHLER: {len(truth)} Truth-Zeilen, aber {len(usable)} verwertbare Schuesse "
-                  f"im Log - das muss exakt uebereinstimmen (chronologische 1:1-Zuordnung). "
-                  f"Haeufigste Ursache: uebrig gebliebene/doppelte Telegramme im Log (alte "
-                  f"Werte im Copy-Buffer) - Log pruefen und ggf. bereinigen. Abbruch.")
+            print(f"FEHLER: {len(truth)} Truth-Zeilen, aber {len(usable)} verwertbare Schuesse - "
+                  f"muss exakt uebereinstimmen (chronologische 1:1-Zuordnung). Abbruch.")
             return
-        print(f"Ground-Truth-Modus: {len(truth)} echte Positionen geladen - "
-              f"optimiere gegen tatsaechlichen Abstand statt interne Konsistenz.")
 
-    target = args.target or (cfg.get("target") if cfg else None) or "paper"
-    geo = GEOMETRY[target]
-    standoff = args.standoff if args.standoff is not None else (
-        (cfg.get("standoff_paper_mm") if target == "paper" else cfg.get("standoff_steel_mm"))
-        if cfg else geo["standoff"])
-    mic_x_nom = (X_SIGN * MIC_HALF_X).tolist()
-    mic_y_nom = (Y_SIGN * geo["half_y"]).tolist()
-    print(f"Zielmodus={target}  Standoff-Basis={standoff:.2f}mm  "
-          f"Mikrofone={'AIR0-3' if args.mics == 4 else 'AIR0-5'}")
-
-    X, Y, Z, speed, base_cost, final_cost, elapsed = run_calibration(
-        usable, mic_idx, mic_x_nom, mic_y_nom, standoff,
-        args.pos_range, args.pos_step, args.speed_min, args.speed_max, args.speed_step,
-        args.passes, truth)
-
-    label = "Positions-Fehler (ggu. Messwerten)" if truth is not None else "Rest-Fehler (interne Konsistenz)"
-    print(f"\n=== Ergebnis ({elapsed:.1f}s Rechenzeit) ===")
-    print(f"Summe {label}: {base_cost:.3f} mm -> {final_cost:.3f} mm "
-          f"({(1-final_cost/base_cost)*100 if base_cost else 0:.1f}% Verbesserung)")
-    if truth is not None:
-        print(f"Durchschnittlicher Positions-Fehler je Schuss: "
-              f"{base_cost/len(usable):.2f} mm -> {final_cost/len(usable):.2f} mm")
-    print(f"Schallgeschwindigkeit: {speed:.1f} m/s\n")
-    print("Justage je Mikrofon (mm) und fertige SET-Befehle:")
-    print(f"{'mic':<5}{'dx':>8}{'dy':>8}{'dz':>8}")
-    for i in mic_idx:
-        dx = X[i] - mic_x_nom[i]
-        dy = Y[i] - mic_y_nom[i]
-        dz = Z[i] - standoff
-        print(f"AIR{i:<3}{dx:8.2f}{dy:8.2f}{dz:8.2f}")
+    if args.method == "grid":
+        dist, base, final, label = calibrate(usable, mic_idx, layout, truth, args.step, args.passes)
+        print(f"\n=== Ergebnis (Rastersuche je Mikrofon) ===")
+        print(f"Summe {label}: {base:.3f} mm -> {final:.3f} mm "
+              f"({(1 - final / base) * 100 if base else 0:.1f}% Verbesserung)")
+        print(f"Durchschnitt je Schuss: {base / len(usable):.3f} mm -> {final / len(usable):.3f} mm\n")
+    else:
+        base = consistency(usable, mic_idx, layout, [0] * mic_geometry.NUM_AIR)
+        dist, rms = joint_fit(usable, mic_idx, layout, truth)
+        final = consistency(usable, mic_idx, layout, dist)
+        print(f"\n=== Ergebnis (gemeinsame Ausgleichsrechnung) ===")
+        print(f"RMS-Laufweg-Rest nach dem Fit: {rms * 1000:.1f} um")
+        print(f"Rest-Fehler wie Firmware (Mittel je Schuss): {base / len(usable):.3f} mm -> "
+              f"{final / len(usable):.3f} mm\n")
+        if any(abs(v) >= mic_geometry.DIST_MAX_UM for v in dist):
+            print(f"WARNUNG: mindestens ein Wert am Limit +-{mic_geometry.DIST_MAX_UM} um - "
+                  f"Anordnung (--layout) bzw. Daten pruefen.\n")
+    print("Entfernungskorrektur je Mikrofon (0.001mm, positiv = weiter von der Scheibenmitte):")
+    for i in range(mic_geometry.NUM_AIR):
+        note = " (Bezug)" if i == 0 else ("" if i in mic_idx else " (nicht ausgewertet)")
+        print(f"  AIR{i}: DIST{i}={int(round(dist[i])):6d}{note}")
     print()
     for i in mic_idx:
-        dx_um = round((X[i] - mic_x_nom[i]) * 1000)
-        dy_um = round((Y[i] - mic_y_nom[i]) * 1000)
-        dz_um = round((Z[i] - standoff) * 1000)
-        print(f"SET MPOSX{i}={dx_um}")
-        print(f"SET MPOSY{i}={dy_um}")
-        print(f"SET MPOSZ{i}={dz_um}")
-    print(f"SET SOUNDSPEED={round(speed)}")
-
-    if elapsed > 0:
-        # ESP32 (240MHz, keine Vektorisierung/HW-Gleitkomma-Batch wie numpy)
-        # grob abschaetzen: numpy-vektorisierte Grid-Auswertung nutzt SIMD/
-        # gecachte Speicherzugriffe, die ein Single-Core-Mikrocontroller ohne
-        # Vektoreinheit nicht hat - konservativ 50-100x langsamer je
-        # Gleitkomma-Operation, siehe Bewertung in der Textantwort.
-        est_min = elapsed * 50 / 60
-        est_max = elapsed * 100 / 60
-        print(f"\n(Diese PC-Rechenzeit betrug {elapsed:.1f}s; auf einem ESP32 "
-              f"ohne SIMD/Vektorisierung ist bei dieser Aufloesung mit grob "
-              f"{est_min:.0f}-{est_max:.0f} Minuten zu rechnen - siehe Bewertung "
-              f"zur 30s-Grenze in der Textantwort.)")
+        print(f"SET DIST{i}={int(round(dist[i]))}")
+    print("CAL IMPORT " + ",".join(f"DIST{i}={int(round(dist[i]))}" for i in mic_idx))
 
 
 if __name__ == "__main__":

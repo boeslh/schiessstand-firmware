@@ -9,7 +9,7 @@
  *
  *   1. Zeitfenster aus dem Piezo ("Gate"): Der Einschlagzeitpunkt t0 muss in
  *      [anker - PIEZOMAX, anker - PIEZOMIN] liegen. Je Mikrofon kommen damit
- *      nur Flanken in [t0min + standoff/c, t0max + maxDist/c] in Frage.
+ *      nur Flanken in [t0min + z_i/c, t0max + maxDist/c] in Frage.
  *      Muendungsknall, Echos lange danach und Stoerflanken fallen raus, egal
  *      in welcher Reihenfolge sie eintreffen.
  *
@@ -27,7 +27,7 @@
  *   4. Lochrand-Modell: Der Komparator loest beim ERSTEN Schall aus. Der
  *      kommt vom Punkt des Lochrands (Radius r = pelletRadiusMm), der dem
  *      jeweiligen Mikrofon am naechsten liegt:
- *          D_i = sqrt( (rho_i - r)^2 + z^2 ),  rho_i = |(x,y) - Mic_i|_xy
+ *          D_i = sqrt( (rho_i - r)^2 + z_i^2 ),  rho_i = |(x,y) - Mic_i|_xy
  *      Gefittet wird das LOCHZENTRUM (x, y) - der Rand geht als bekannte
  *      Geometrie ein, nicht als Heuristik.
  *
@@ -49,7 +49,8 @@ constexpr int MAX_EDGES = 8;    // Kandidatenflanken je Mic nach dem Gate
 
 struct Geometry {
     float micX[NMIC], micY[NMIC];
-    float standoffMm;       // Abstand Mic-Ebene <-> Scheibe (z)
+    float micZ[NMIC];       // Abstand Mic <-> Scheibe (z) je Mic (Rev 4.20.0,
+                            // vorher ein gemeinsamer standoffMm)
     float soundMmPerNs;     // z.B. 0.000355
     float pelletRadiusMm;   // 2.25 bei 4,5mm; 0 = Punktquelle
     float maxDistMm;        // max. Distanz Einschlag<->Mic (fuer das Gate)
@@ -102,7 +103,7 @@ static inline float pathMm(const Geometry &g, int i, float x, float y,
     if (rho < 1e-3f) rho = 1e-3f;
     float rr = rho - g.pelletRadiusMm;
     if (rr < 0.0f) rr = 0.0f;                      // physikalisch ausgeschlossen
-    const float D = sqrtf(rr*rr + g.standoffMm*g.standoffMm);
+    const float D = sqrtf(rr*rr + g.micZ[i]*g.micZ[i]);
     if (dDdx) {
         const float k = rr / (D * rho);
         *dDdx = k * dx;
@@ -121,19 +122,21 @@ static bool solveTrio(const Geometry &g, const int m[3], const float sMm[3],
     int r = 0;
     for (int k = 1; k < 3; k++) if (sMm[k] < sMm[r]) r = k;
     const int a = (r + 1) % 3, b = (r + 2) % 3;
-    const float Xr = g.micX[m[r]], Yr = g.micY[m[r]];
+    const float Xr = g.micX[m[r]], Yr = g.micY[m[r]], Zr = g.micZ[m[r]];
     const float ra = sMm[a] - sMm[r], rb = sMm[b] - sMm[r];
-    const float Xa = g.micX[m[a]], Ya = g.micY[m[a]];
-    const float Xb = g.micX[m[b]], Yb = g.micY[m[b]];
-    const float Kr = Xr*Xr + Yr*Yr;
-    const float A1 = 2*(Xa-Xr), B1 = 2*(Ya-Yr), C1 = 2*ra, D1 = Xa*Xa+Ya*Ya-Kr-ra*ra;
-    const float A2 = 2*(Xb-Xr), B2 = 2*(Yb-Yr), C2 = 2*rb, D2 = Xb*Xb+Yb*Yb-Kr-rb*rb;
+    const float Xa = g.micX[m[a]], Ya = g.micY[m[a]], Za = g.micZ[m[a]];
+    const float Xb = g.micX[m[b]], Yb = g.micY[m[b]], Zb = g.micZ[m[b]];
+    // K = X^2+Y^2+Z^2: bei unterschiedlichem z je Mic bleibt das System
+    // linear in x/y/d, z^2 geht nur als Konstante ein
+    const float Kr = Xr*Xr + Yr*Yr + Zr*Zr;
+    const float A1 = 2*(Xa-Xr), B1 = 2*(Ya-Yr), C1 = 2*ra, D1 = Xa*Xa+Ya*Ya+Za*Za-Kr-ra*ra;
+    const float A2 = 2*(Xb-Xr), B2 = 2*(Yb-Yr), C2 = 2*rb, D2 = Xb*Xb+Yb*Yb+Zb*Zb-Kr-rb*rb;
     const float det = A1*B2 - A2*B1;
     if (fabsf(det) < 1e-6f) return false;
     const float x0 = (D1*B2 - D2*B1)/det, x1 = (C2*B1 - C1*B2)/det;
     const float y0 = (A1*D2 - A2*D1)/det, y1 = (A2*C1 - A1*C2)/det;
     const float px = x0 - Xr, py = y0 - Yr;
-    const float z2 = g.standoffMm*g.standoffMm;
+    const float z2 = Zr*Zr;
     const float qa = 1.0f - x1*x1 - y1*y1;
     const float qb = -2.0f*(px*x1 + py*y1);
     const float qc = -(px*px + py*py + z2);
@@ -231,7 +234,7 @@ static bool locate(const Geometry &g, const Edges &in, const Gate &gate,
         e.enabled[i] = in.enabled[i];
         e.n[i] = 0;
         if (!in.enabled[i]) continue;
-        const float lo = gate.t0MinNs + g.standoffMm / c - p.inlierTolNs;
+        const float lo = gate.t0MinNs + g.micZ[i] / c - p.inlierTolNs;
         const float hi = gate.t0MaxNs + g.maxDistMm  / c + p.inlierTolNs;
         for (int k = 0; k < in.n[i] && e.n[i] < MAX_EDGES; k++) {
             const float t = in.t[i][k];

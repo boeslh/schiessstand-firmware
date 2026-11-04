@@ -7,8 +7,12 @@
 > `docs/protokoll-referenz.md` Abschnitte 4.5b/5.2/7.3b/7.4. Details, die von
 > den Code-Beispielen unten abweichen: `computePostWait()`/`maxDistMm` sind in
 > der Firmware `updatePostWaitUs()`/`updateRimMaxDist()` und berechnen die
-> maximale Mic-Distanz **dynamisch** aus der aktuellen Geometrie (`SET
-> MICHALFX`/`STANDOFFSTEEL`/`STANDOFFPAPER`) statt fest 320mm anzunehmen;
+> maximale Mic-Distanz **dynamisch** aus der aktuellen Geometrie (bis Rev
+> 4.19 `SET MICHALFX`/`STANDOFFSTEEL`/`STANDOFFPAPER`, seit Rev 4.20.0 die
+> feste Mikrofon-Anordnung `MIC_LAYOUT` inkl. `SET DIST<i>`) statt fest 320mm
+> anzunehmen; seit Rev 4.20.0 hat `shotloc::Geometry` statt `standoffMm` ein
+> eigenes `micZ[i]` je Mikrofon, und es gibt keinen Timing-Offset mehr
+> (`rimBuildEdges()` ohne `ofsNs`);
 > `SET WINDOW`/`TDOA`/`BSHIFTPCT`/`BSHIFTCAP`/`RADIUS`/`MINCLUSTER`/
 > `MAXPRECISION` sind **nicht** entfallen, sondern bleiben für `ALGO=CLASSIC`
 > weiter in Kraft (nur bei `ALGO=RIM` wirkungslos). Die Hardware-Zeitstempel-
@@ -184,6 +188,7 @@ static void processShotAnchored()
     }
 
     shotloc::Geometry g;
+    // Seit Rev 4.20.0: g.micZ[i] = MIC_Z[i] je Mic statt g.standoffMm
     for (int i = 0; i < NUM_AIR; i++) { g.micX[i] = MIC_X[i]; g.micY[i] = MIC_Y[i]; }
     g.standoffMm     = micStandoffMm;
     g.soundMmPerNs   = soundMmPerNs;
@@ -211,7 +216,8 @@ kommt dort praktisch zeitgleich mit dem Einschlag.
 
 **Ohne Piezo (`SET PIEZO=0`):** Koinzidenz-Trigger – erst auswerten, wenn
 ≥ MINMICS Kanäle innerhalb von `maxDist/c` eine Flanke haben; Anker = früheste
-dieser Flanken, `gate = [anker − maxDist/c, anker − standoff/c]`.
+dieser Flanken, `gate = [anker − maxDist/c, anker − standoff/c]` (seit Rev
+4.20.0 je Mic `z_i` statt eines gemeinsamen Standoffs).
 
 ### 3.4 Weitere Anpassungen
 - `CAL START`: je Schuss die `Edges` speichern, Kosten = Σ `r.rmsNs²`
@@ -251,8 +257,9 @@ es dient nur als Gate.
 
 4. **Komparator-Laufzeit abhängig von der Amplitude** (fernes Mic = leiser =
    spätere Schwellenüberschreitung). Wirkt wie eine falsche Schallgeschwindigkeit
-   und wird von `SET SOUNDSPEED` teilweise aufgefangen (die empirischen 355 m/s
-   könnten auch daher kommen).
+   und wurde bis Rev 4.19 von `SET SOUNDSPEED` teilweise aufgefangen (die
+   empirischen 355 m/s könnten auch daher kommen). Seit Rev 4.20.0 kommt die
+   Schallgeschwindigkeit nur noch aus der Temperatur (`SET TEMP`/DHT22).
    **Umgesetzt seit Rev 4.14.0** (ohne Zusatzhardware): Bei `SET CAPTURE=MCPWM`
    wird zusätzlich die fallende Flanke erfasst; die Pulsbreite dient als
    Amplitudenmaß, `SET WALKK` korrigiert `t += K·(w − w̄)` (per `SET WALKCAL=1`

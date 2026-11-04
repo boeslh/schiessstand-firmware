@@ -8,7 +8,7 @@ Der Schall entsteht dort, wo das Papier durchtrennt wird - am Lochrand. Jedes
 Mikrofon loest beim ERSTEN eintreffenden Schall aus, also beim Randpunkt, der
 ihm am naechsten liegt:
 
-    D_i = min_{u in U}  sqrt( |c + r_eff * u - m_i|_xy^2 + z^2 )
+    D_i = min_{u in U}  sqrt( |c + r_eff * u - m_i|_xy^2 + z_i^2 )
 
   c      Lochzentrum (gesucht)
   r_eff  wirksamer akustischer Radius (0 .. ~2.25 mm, per Scan bestimmt)
@@ -120,13 +120,15 @@ def _inv3(a):
 # ---------------------------------------------------------------------------
 # Startwert: Punktquelle, Dreier-Kombinationen (wie Firmware)
 # ---------------------------------------------------------------------------
-def _trio(ref, a, b, s, mic_x, mic_y, z):
-    xr, yr = mic_x[ref], mic_y[ref]
+def _trio(ref, a, b, s, mic_x, mic_y, mic_z):
+    # Rev 4.20.0: eigenes z je Mic - z^2 geht nur als Konstante ein
+    xr, yr, zr = mic_x[ref], mic_y[ref], mic_z[ref]
     ra, rb = s[a] - s[ref], s[b] - s[ref]
+    kr = xr ** 2 + yr ** 2 + zr ** 2
     a1, b1, c1 = 2 * (mic_x[a] - xr), 2 * (mic_y[a] - yr), 2 * ra
-    d1 = mic_x[a] ** 2 + mic_y[a] ** 2 - xr ** 2 - yr ** 2 - ra ** 2
+    d1 = mic_x[a] ** 2 + mic_y[a] ** 2 + mic_z[a] ** 2 - kr - ra ** 2
     a2, b2, c2 = 2 * (mic_x[b] - xr), 2 * (mic_y[b] - yr), 2 * rb
-    d2 = mic_x[b] ** 2 + mic_y[b] ** 2 - xr ** 2 - yr ** 2 - rb ** 2
+    d2 = mic_x[b] ** 2 + mic_y[b] ** 2 + mic_z[b] ** 2 - kr - rb ** 2
     det = a1 * b2 - a2 * b1
     if abs(det) < 1e-9:
         return None
@@ -135,7 +137,7 @@ def _trio(ref, a, b, s, mic_x, mic_y, z):
     px, py = x0 - xr, y0 - yr
     qa = 1 - x1 * x1 - y1 * y1
     qb = -2 * (px * x1 + py * y1)
-    qc = -(px * px + py * py + z * z)
+    qc = -(px * px + py * py + zr * zr)
     if abs(qa) < 1e-9:
         if abs(qb) < 1e-9:
             return None
@@ -156,9 +158,11 @@ def _trio(ref, a, b, s, mic_x, mic_y, z):
 # Fit eines Schusses
 # ---------------------------------------------------------------------------
 class Geo:
-    def __init__(self, mic_x, mic_y, standoff, sound_mm_per_ns):
+    def __init__(self, mic_x, mic_y, mic_z, sound_mm_per_ns):
+        # mic_z: Abstand vor der Scheibe je Mic (Liste, Rev 4.20.0); ein
+        # einzelner Wert gilt fuer alle Mics (alte Aufrufe mit standoff)
         self.mic_x, self.mic_y = mic_x, mic_y
-        self.z = standoff
+        self.z = list(mic_z) if isinstance(mic_z, (list, tuple)) else [mic_z] * len(mic_x)
         self.c = sound_mm_per_ns
 
 
@@ -179,7 +183,7 @@ def fit_shot(geo, edges, r_eff, mask, tol_ns=3000.0, huber_ns=800.0, min_mics=4)
     def assign(x, y, s0):
         pick, cost = {}, 0.0
         for i in mics:
-            pr = path_and_grad(x, y, geo.mic_x[i], geo.mic_y[i], geo.z, r_eff, mask)
+            pr = path_and_grad(x, y, geo.mic_x[i], geo.mic_y[i], geo.z[i], r_eff, mask)
             if pr is None:
                 return None, 1e30
             best = min(edges[i], key=lambda t: abs(t * c - s0 - pr[0]))
@@ -205,7 +209,7 @@ def fit_shot(geo, edges, r_eff, mask, tol_ns=3000.0, huber_ns=800.0, min_mics=4)
             if abs(x) > 400 or abs(y) > 400:
                 continue
             # s0 an Randmodell anpassen (Randversatz ist fast gleichtaktig)
-            ps = [path_and_grad(x, y, geo.mic_x[k], geo.mic_y[k], geo.z, r_eff, mask) for k in trio]
+            ps = [path_and_grad(x, y, geo.mic_x[k], geo.mic_y[k], geo.z[k], r_eff, mask) for k in trio]
             if any(p is None for p in ps):
                 continue
             s0 = sum(s[k] - p[0] for k, p in zip(trio, ps)) / 3
@@ -225,7 +229,7 @@ def fit_shot(geo, edges, r_eff, mask, tol_ns=3000.0, huber_ns=800.0, min_mics=4)
             ata = [[0.0] * 3 for _ in range(3)]
             atb = [0.0] * 3
             for i, t in pick.items():
-                d, gx, gy = path_and_grad(x, y, geo.mic_x[i], geo.mic_y[i], geo.z, r_eff, mask)
+                d, gx, gy = path_and_grad(x, y, geo.mic_x[i], geo.mic_y[i], geo.z[i], r_eff, mask)
                 r = t * c - s0 - d
                 w = 1.0 if abs(r) <= kh else kh / abs(r)
                 j = (gx, gy, 1.0)
@@ -247,7 +251,7 @@ def fit_shot(geo, edges, r_eff, mask, tol_ns=3000.0, huber_ns=800.0, min_mics=4)
 
     resid = {}
     for i, t in pick.items():
-        d = path_and_grad(x, y, geo.mic_x[i], geo.mic_y[i], geo.z, r_eff, mask)[0]
+        d = path_and_grad(x, y, geo.mic_x[i], geo.mic_y[i], geo.z[i], r_eff, mask)[0]
         resid[i] = (t * c - s0 - d) / c   # ns
     n = len(resid)
     rss_ns2 = sum(v * v for v in resid.values())

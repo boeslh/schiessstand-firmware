@@ -72,6 +72,44 @@
   #error "Unbekanntes BOARD_LAYOUT - siehe include/board_layout.h"
 #endif
 
+// ============================================================================
+//  Mikrofon-Anordnung (Rev 4.20.0) - Soll-Positionen der Mikrofone
+// ============================================================================
+//  Unabhaengig vom Platinenlayout waehlbar: MIC_LAYOUT unten setzen oder per
+//  -DMIC_LAYOUT=... in platformio.ini. Koordinaten in mm, Ursprung =
+//  Scheibenmittelpunkt, x nach rechts, y nach oben (Schuetzensicht), z =
+//  Abstand vor der Papierscheibe. Reihenfolge AIR0..AIR5 (siehe oben).
+//
+//  Die Kalibrierung (SET DIST<i> bzw. CAL START) verschiebt jedes Mikrofon
+//  entlang seiner Verbindungslinie zum Scheibenmittelpunkt; die Richtung
+//  (Winkel) bleibt fest.
+#define MIC_LAYOUT_FLAT     1    // bis Rev 4.19: flach in der Seitenwand
+#define MIC_LAYOUT_ANGLED   2    // auf den Scheibenmittelpunkt ausgerichtet
+
+#ifndef MIC_LAYOUT
+#define MIC_LAYOUT  MIC_LAYOUT_ANGLED
+#endif
+
+#if MIC_LAYOUT == MIC_LAYOUT_FLAT
+  #define MIC_LAYOUT_NAME     "flat"
+  // Werks-Defaults der frueheren SET MICHALFX=115 / STANDOFFPAPER=28
+  //                          AIR0    AIR1    AIR2    AIR3    AIR4    AIR5
+  #define MIC_NOM_X_MM      { -115.0f, 115.0f, -115.0f, 115.0f, -115.0f, 115.0f }
+  #define MIC_NOM_Y_MM      {  -85.0f, -85.0f,   85.0f,  85.0f,    0.0f,   0.0f }
+  #define MIC_NOM_Z_MM      {   28.0f,  28.0f,   28.0f,  28.0f,   28.0f,  28.0f }
+
+#elif MIC_LAYOUT == MIC_LAYOUT_ANGLED
+  #define MIC_LAYOUT_NAME     "angled"
+  // Entfernung zum Scheibenmittelpunkt: oben/unten 134,47 mm, mitte 115,73 mm
+  //                          AIR0    AIR1    AIR2    AIR3    AIR4    AIR5
+  #define MIC_NOM_X_MM      { -109.0f, 109.0f, -109.0f, 109.0f, -113.0f, 113.0f }
+  #define MIC_NOM_Y_MM      {  -75.0f, -75.0f,   75.0f,  75.0f,    0.0f,   0.0f }
+  #define MIC_NOM_Z_MM      {   24.0f,  24.0f,   24.0f,  24.0f,   25.0f,  25.0f }
+
+#else
+  #error "Unbekanntes MIC_LAYOUT - siehe include/board_layout.h"
+#endif
+
 // Frontplatten-Treffer (nur mit FRONT_PIN >= 0): wird als gueltiger Schuss
 // an dieser festen Position gemeldet ("shot" mit "front":1), Scheiben-
 // koordinaten in 0.001 mm (x nach rechts, y nach oben, 0/0 = Scheibenmitte).

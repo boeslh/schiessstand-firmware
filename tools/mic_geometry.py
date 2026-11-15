@@ -26,9 +26,10 @@ NUM_AIR = 6
 # Soll-Positionen (x, y, z) je Mikrofon in mm, identisch zu board_layout.h
 LAYOUTS = {
     # auf die Scheibenmitte ausgerichtet (Default ab Rev 4.20.0)
-    "angled": [(-109.0, -75.0, 24.0), (109.0, -75.0, 24.0),
-               (-109.0,  75.0, 24.0), (109.0,  75.0, 24.0),
-               (-113.0,   0.0, 25.0), (113.0,   0.0, 25.0)],
+    # Messelement (Membran), Vermessung 2026-11-15 - siehe board_layout.h
+    "angled": [(-110.54, -75.46, 25.15), (110.54, -75.46, 25.15),
+               (-110.54,  75.46, 25.15), (110.54,  75.46, 25.15),
+               (-114.33,   0.0,  25.76), (114.33,   0.0,  25.76)],
     # flach in der Seitenwand (bis Rev 4.19, Werks-Defaults MICHALFX/STANDOFFPAPER)
     "flat":   [(-115.0, -85.0, 28.0), (115.0, -85.0, 28.0),
                (-115.0,  85.0, 28.0), (115.0,  85.0, 28.0),

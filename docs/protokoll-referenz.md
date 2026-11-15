@@ -7,7 +7,7 @@ kann. Beschreibt den **Ist-Zustand**, keine geplanten Erweiterungen (dafür sieh
 `docs/remote-interaktion-konzept.md` im selben Repo).
 
 - Firmware-Datei: `src/schiessstand_firmware.ino`
-- Firmware-Version zum Zeitpunkt dieser Doku: **4.20.0**
+- Firmware-Version zum Zeitpunkt dieser Doku: **4.21.0**
 - Bei Abweichungen zwischen diesem Dokument und dem Quellcode gilt der
   Quellcode als maßgeblich.
 - Rev 4.9.0 hat die erste Umsetzungsstufe aus
@@ -102,6 +102,18 @@ kann. Beschreibt den **Ist-Zustand**, keine geplanten Erweiterungen (dafür sieh
   - Gespeicherte Offsets, Schallgeschwindigkeit und Zonen-Sätze werden nicht
     übernommen - **nach dem Update neu kalibrieren**.
 
+- Rev 4.21.0: **Erfassung und Rechenweg getrennt.** `SET ALGO=CLASSIC|RIM`
+  wählt nur noch den Rechenweg, das neue `SET BUFFER=0|1` die Erfassung
+  (5.2, 7.3d): `0` = Sammelfenster ab der ersten Mic-Flanke (bisher
+  CLASSIC), `1` = Piezo als Auslöser, Flanken rückwirkend aus dem
+  Ringpuffer (bisher RIM). Ohne gespeicherten Wert wird `BUFFER` aus `ALGO`
+  abgeleitet (`RIM` → 1), bestehende Geräte verhalten sich also gleich.
+  **Neu möglich:** `CLASSIC` + `BUFFER=1` (keine Flanke geht durch
+  Mündungsknall/Sperrzeit verloren, Auswertung wie CLASSIC) und `RIM` +
+  `BUFFER=0`. `shot` und `config` tragen das Feld `buffer`; `raw.ref` ist
+  nur bei `RIM` + `BUFFER=1` `"piezo"`. Hinweis für den Host: `SET ALGO=RIM`
+  schaltet die Erfassung **nicht** mehr mit um - für das bisherige
+  RIM-Verhalten `SET ALGO=RIM` **und** `SET BUFFER=1` senden.
 ---
 
 ## 1. Systemüberblick
@@ -328,7 +340,7 @@ Gesendet: auf `SHOW`-Befehl, und automatisch am Ende von `CAL START`
  "mic_dist_um":[0,0,0,0,0,0],"mic_enabled":[1,1,1,1,1,1],"cal_shots":10,
  "mic_layout":"angled","bullet_shift_pct":30,"bullet_shift_cap_mm":3.00,
  "cluster_corr":1,"cluster_iter":5,"lsq":0,"lsq_pellet_r_mm":2.25,
- "algo":"classic","pellet_r_mm":2.25,"max_sigma_um":2000,"capture":"isr",
+ "algo":"classic","buffer":0,"pellet_r_mm":2.25,"max_sigma_um":2000,"capture":"isr",
  "walk_k":0.000,"walk_cal":0,"walk_max_us":150,
  "use_piezo":1,"piezo_req":1,"piezo_min_us":100,"piezo_max_us":1400,
  "test_cooldown_ms":3000,"offset_x_um":0,"offset_y_um":0,
@@ -434,6 +446,7 @@ Stand-PC-Seite):
 |---|---|---|
 | `seq` | uint | fortlaufende Sequenznummer, beginnt bei 1 nach Boot oder `RESET`-Befehl, **überläuft nicht in der Praxis** (uint32). Bei `SET SENDREJECT=0` (Default) zählen nur `shot`-Telegramme, bei `SENDREJECT=1` alle Auslösungen (shot+reject zusammen) |
 | `algo` | `"classic"` oder `"rim"` | **seit Rev 4.11.0**, siehe oben bei `reject` und 4.5b |
+| `buffer` | 0/1 | **seit Rev 4.21.0**: Erfassung (`SET BUFFER`), mit der dieser Schuss erfasst wurde. Bei `algo:"classic"` ist `air_ns` in beiden Fällen relativ zur ersten Flanke |
 | `air_ns` | Array[6] von Arrays | **nur bei `algo:"classic"`** (siehe 4.5b für `algo:"rim"`): pro Mikrofonkanal (Index = Kanal, siehe 7.1) alle erfassten Flankenzeiten in ns relativ zum ersten Ereignis des Fensters (`firstAirCC`); leeres Array `[]` = Kanal hat in diesem Fenster nicht ausgelöst; **erste Flanke pro Kanal** (`air_ns[i][0]`) ist die für die Positionslösung verwendete Zeit; weitere Flanken (Nachschwinger/Mehrfachtrigger) sind rein informativ |
 | `air_w_ns` | Array[6] von int oder `null` | **seit Rev 4.14.0, nur bei aktivem MCPWM-Capture** (`status.capture:"mcpwm"`, sonst fehlt das Feld): Pulsbreite der ersten Flanke je Kanal in ns = Zeit, die das Mic-Signal über der Komparatorschwelle blieb (Maß für die Amplitude). `null` = keine plausible fallende Flanke (z.B. Breite > `WALKMAX`). Grundlage der `WALKK`-Korrektur; `air_ns` selbst bleibt **unkorrigiert** (Rohzeiten) |
 | `x_um_pre`,`y_um_pre`,`precision_um_pre`,`cluster_hits_pre` | — | **nur bei `SET DEBUG=3`**: Roh-Position vor dem Verifizierungsschritt (siehe 7.3), zum Vergleich mit dem finalen Ergebnis |
@@ -472,7 +485,7 @@ Lochrand-Modell). Das Telegrammformat bleibt strukturell gleich (`type`,
 definiert oder entfallen/kommen neu hinzu:
 
 ```json
-{"type":"shot","seq":44,"algo":"rim",
+{"type":"shot","seq":44,"algo":"rim","buffer":1,
  "air_ns":[[-820000,-819200],[-818300],[],[820,940],[-817100],[]],
  "x_um":12480,"y_um":-3190,"sigma_x_um":410,"sigma_y_um":390,
  "rms_ns":145,"t0_ns":-819180,"used_mask":47,"pos_valid":1,
@@ -519,8 +532,8 @@ Parametern nachrechnen.
  "sound_act_mps":343.85,"walk_k":0.500,"walk_max_us":150,
  "win_pre_ns":1450000,"win_post_ns":1600000,
  "mic_dist_um":[0,-420,300,110,-30,15],
- "mic_pos_um":[[-109000,-75000,24000],[108660,-74766,23925],[-109243,75167,24054],
-               [109089,75061,24020],[-112971,0,24994],[113015,0,25003]],
+ "mic_pos_um":[[-110540,-75460,25150],[110199,-75227,25072],[-110784,75626,25205],
+               [110629,75521,25170],[-114301,0,25753],[114345,0,25763]],
  "mic_en":[1,1,1,1,1,1],"piezo_ns":1180000,
  "rise_ns":[[0],[816667],[930000],[1200000],[1500000],[-38200,1650000]],
  "fall_ns":[[40000],[856667],[970000],[1240000],[1540000],[1689000]],
@@ -531,7 +544,7 @@ Parametern nachrechnen.
 |---|---|---|
 | `seq` | uint | identisch zum unmittelbar vorausgehenden `shot` |
 | `algo` | `"classic"`\|`"rim"` | Pfad, der den Schuss ausgewertet hat |
-| `ref` | `"first"`\|`"piezo"` | Zeitnullpunkt aller `*_ns`-Werte: `"first"` (CLASSIC) = erste Flanke des Sammelfensters, identisch zu `air_ns` im `shot`; `"piezo"` (RIM) = Piezo-Flanke |
+| `ref` | `"first"`\|`"piezo"` | Zeitnullpunkt aller `*_ns`-Werte: `"piezo"` nur bei `algo:"rim"` mit `BUFFER=1` (Piezo-Flanke); sonst `"first"` = erste Flanke (bei CLASSIC identisch zu `air_ns` im `shot`, auch bei `BUFFER=1`) |
 | `capture` | `"isr"`\|`"mcpwm"` | aktive Erfassung. Bei `"isr"` sind die `fall_ns`-Listen immer leer |
 | `sound_act_mps`, `walk_k`, `walk_max_us`, `mic_dist_um`, `mic_en` | | zum Schusszeitpunkt aktive Werte (`mic_dist_um`/`mic_en` je Kanal, Index wie 7.1). Seit Rev 4.20.0 `mic_dist_um` statt `ofs_ns` |
 | `mic_pos_um` | Array[6] von [x,y,z] (0.001 mm) | **seit Rev 4.20.0**: tatsächlich gerechnete Mikrofon-Positionen (Anordnung `MIC_LAYOUT` inkl. `DIST<i>`) - der Simulator kann damit direkt rechnen |
@@ -681,7 +694,8 @@ Werte case-sensitiv.
 | `CLUSTERITER` | 0-10 | 5 | – | **seit Rev 4.12.0**: zusätzliche Durchgänge, in denen der `RADIUS`-Cluster um den jeweils neuen Mittelpunkt neu gebildet wird (Mean-Shift, Abbruch sobald stabil); 0 = einmalig um die Stufe-1-Lösung (bis 4.11.5). Nur `ALGO=CLASSIC` |
 | `LSQ` | 0/1 | 0 | – | **seit Rev 4.12.0**: Endposition zusätzlich per Ausgleichsrechnung über alle ausgelösten Mics verfeinern (braucht ≥ 4 Mics, bei ≥ 5 Echo-Schutz durch probeweises Weglassen eines Mics). Bei Fehlschlag bleibt die Cluster-Position. Nur `ALGO=CLASSIC` |
 | `LSQPELLETR` | 0.0-5.0 (mm) | 2.25 | – | **seit Rev 4.12.0**: Lochrand-Radius für `LSQ` (0 = Punktquelle) - unabhängig von `PELLETR` (`ALGO=RIM`) |
-| `ALGO` | `CLASSIC`\|`RIM` | `CLASSIC` | – | **seit Rev 4.11.0**: Auswertepfad, siehe 4.5b/7.3b. `RIM` ignoriert `PIEZO=0` (Piezo ist dort immer der Trigger) |
+| `ALGO` | `CLASSIC`\|`RIM` | `CLASSIC` | – | **seit Rev 4.11.0**, seit Rev 4.21.0 **nur der Rechenweg**: `CLASSIC` = Dreier-Kombinationen + Cluster, `RIM` = gewichtete Ausgleichsrechnung mit Lochrand-Modell (siehe 4.5b/7.3b). Die Erfassung wählt `BUFFER`. Antwort `{"type":"ok","set":"algo","value":"RIM","buffer":1}` |
+| `BUFFER` | 0\|1 | 0 (ohne gespeicherten Wert: 1 bei `ALGO=RIM`) | – | **seit Rev 4.21.0**: Erfassung. `0` = Sammelfenster ab der ersten Mic-Flanke (Fenster `WINDOW`/`TDOA`, Sperrzeit `DEBOUNCE`/`REJECTLOCK`); `1` = Piezo ist der **einzige** Auslöser (`PIEZO=0` wird ignoriert, Antwort dann mit `warn`), die Mic-Flanken kommen rückwirkend aus dem Ringpuffer - Flanken aus Mündungsknall/Sperrzeit gehen nicht verloren. Siehe 7.3d |
 | `PELLETR` | 0.0-10.0 (mm) | 2.25 | – | Lochrand-Radius für `ALGO=RIM` (0=Punktquelle) |
 | `MAXSIGMA` | 0.0-50.0 (mm) | 2.0 | – | `clean`-Schwelle für `ALGO=RIM` (max. 1-Sigma-Unsicherheit) |
 | `PIEZO` | 0\|1 | 1 | – | Piezo als Trigger-Bestätigung nutzen |
@@ -934,7 +948,7 @@ nicht. Empfohlenes Vorgehen: `CAPTURE=MCPWM`, `CAL RESET`, `WALKCAL=1`,
 
   | Anordnung | oben (AIR2/3) | mitte (AIR4/5) | unten (AIR0/1) | Entfernung zur Scheibenmitte |
   |---|---|---|---|---|
-  | `angled` (Default): auf die Scheibenmitte ausgerichtet | x=∓109, y=+75, z=24 | x=∓113, y=0, z=25 | x=∓109, y=−75, z=24 | oben/unten 134,47 mm, mitte 115,73 mm |
+  | `angled` (Default): auf die Scheibenmitte ausgerichtet | x=∓110,54, y=+75,46, z=25,15 | x=∓114,33, y=0, z=25,76 | x=∓110,54, y=−75,46, z=25,15 | oben/unten 136,18 mm, mitte 117,19 mm (Messelement/Membran, 3 mm hinter der Mikrofon-Vorderseite) |
   | `flat` (bis Rev 4.19): flach in der Seitenwand | x=∓115, y=+85, z=28 | x=∓115, y=0, z=28 | x=∓115, y=−85, z=28 | 145,72 / 118,36 mm |
 
   (∓: links negativ, rechts positiv; mm.) Die Kalibrierung (`DIST<i>`)
@@ -998,7 +1012,10 @@ Gilt für `SET ALGO=CLASSIC` (Default). Für `SET ALGO=RIM` siehe 7.3b.
 
 ### 7.3b Auswertungs-Pipeline bei `SET ALGO=RIM` (seit Rev 4.11.0)
 
-Siehe `schusserkennung-rev5.md` für die vollständige Herleitung; Kurzfassung:
+Siehe `schusserkennung-rev5.md` für die vollständige Herleitung; Kurzfassung.
+Seit Rev 4.21.0 gelten die Punkte 1 und 2 nur bei `SET BUFFER=1`; mit
+`BUFFER=0` rechnet RIM mit den Flanken des Sammelfensters (Bezug = erste
+Flanke, Einschlag in `[-maxDist/c, 0]`), siehe 7.3d.
 
 1. **Ringpuffer statt Sammelfenster:** jede Luft-Mic-Flanke wird laufend in
    einem Ringpuffer je Kanal aufgezeichnet, unabhängig von Sperrzeit/
@@ -1050,6 +1067,35 @@ Der Server-Simulator rechnet identisch (`server/sim_zones.go`); die Sätze
 entstehen dort per Foto-Kalibrierung („One-Click“) und werden per `SET ZCAL`
 übertragen. `CAL START` und `CAL IMPORT` ändern nur die Basiswerte, `CAL RESET`
 verwirft zusätzlich die Zonen-Sätze.
+
+### 7.3d Erfassung (`SET BUFFER`) und Rechenweg (`SET ALGO`), seit Rev 4.21.0
+
+| | `ALGO=CLASSIC` | `ALGO=RIM` |
+|---|---|---|
+| `BUFFER=0` (Default) | bisheriges CLASSIC | RIM mit den Flanken des Sammelfensters |
+| `BUFFER=1` | **neu:** Sammelfenster rückwirkend aus dem Ringpuffer, dann CLASSIC | bisheriges RIM |
+
+**`BUFFER=0`:** Die erste Mic-Flanke nach Ablauf der Sperrzeit öffnet das
+Sammelfenster; je Kanal zählen Flanken bis `TDOA` danach. Flanken vor dem
+Fenster oder während der Sperrzeit gehen verloren - öffnet z.B. der
+Mündungsknall das Fenster, fehlen die Einschlag-Flanken (Folge: `reject`).
+
+**`BUFFER=1`:** Die Mics schreiben laufend in einen Ringpuffer (32 Flanken
+je Kanal), ausgelöst wird nur durch das Piezo. Nach der Wartezeit wird
+rückwirkend ausgewertet:
+
+- `ALGO=CLASSIC`: erste Flanke = früheste Mic-Flanke in
+  `[Piezo − PIEZOMAX, Piezo − PIEZOMIN]` (dieselbe Bedingung, die bei
+  `BUFFER=0` für `piezo_ok` gilt), je Kanal die Flanken bis `TDOA` danach.
+  Damit läuft die gewohnte CLASSIC-Auswertung inkl. Zonen, `CAL START` und
+  `clean`-Bewertung. Ein früherer Mündungsknall oder eine Flanke in der
+  Sperrzeit stört nicht mehr.
+- `ALGO=RIM`: wie 7.3b.
+
+Voraussetzung für `BUFFER=1` ist ein funktionierendes Piezo - ohne
+Piezo-Flanke wird nichts ausgewertet. Nach einem Wechsel von `BUFFER` oder
+`ALGO` neu kalibrieren (`CAL START`), da sich die verwendeten Flanken
+ändern können.
 
 ### 7.4 Kalibrierungsablauf (`CAL START`)
 

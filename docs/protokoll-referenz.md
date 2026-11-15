@@ -7,7 +7,7 @@ kann. Beschreibt den **Ist-Zustand**, keine geplanten Erweiterungen (dafür sieh
 `docs/remote-interaktion-konzept.md` im selben Repo).
 
 - Firmware-Datei: `src/schiessstand_firmware.ino`
-- Firmware-Version zum Zeitpunkt dieser Doku: **4.21.0**
+- Firmware-Version zum Zeitpunkt dieser Doku: **4.22.0**
 - Bei Abweichungen zwischen diesem Dokument und dem Quellcode gilt der
   Quellcode als maßgeblich.
 - Rev 4.9.0 hat die erste Umsetzungsstufe aus
@@ -114,6 +114,14 @@ kann. Beschreibt den **Ist-Zustand**, keine geplanten Erweiterungen (dafür sieh
   nur bei `RIM` + `BUFFER=1` `"piezo"`. Hinweis für den Host: `SET ALGO=RIM`
   schaltet die Erfassung **nicht** mehr mit um - für das bisherige
   RIM-Verhalten `SET ALGO=RIM` **und** `SET BUFFER=1` senden.
+
+- Rev 4.22.0: **`ACTION TARGETCHANGE` für den Scheibenwechsel** (neue
+  Scheibe, Umschalten Probe → Wertung), siehe 5.5/7.5. Bei `PAPERAUTO=0`
+  wird nicht vorgeschoben (`"state":"skipped"`). Läuft gerade ein Vorschub
+  (z.B. vom letzten Schuss), wird der Scheibenwechsel vorgemerkt und direkt
+  danach ausgeführt (`"state":"queued"`) statt mit `"paper feed busy"`
+  abgelehnt zu werden. Die ok-Antwort trägt das neue Feld `state`.
+  `TESTSHOOTPAPER` bleibt unverändert.
 ---
 
 ## 1. Systemüberblick
@@ -789,7 +797,7 @@ Konfiguration zu ändern.
 | `ACTION LIGHT=ON` | schaltet die Standbeleuchtung (GPIO22) sofort fest an, **pausiert** die automatische Verbindungsanzeige (3.8) komplett | `{"type":"ok","action":"light","state":"on"}` |
 | `ACTION LIGHT=OFF` | wie `ON`, aber fest aus | `{"type":"ok","action":"light","state":"off"}` |
 | `ACTION LIGHT=AUTO` | gibt die Kontrolle zurück an die automatische Verbindungsanzeige | `{"type":"ok","action":"light","state":"auto"}` |
-| `ACTION TARGETCHANGE` | Scheibenwechsel/Papiervorschub - **identischer Codepfad wie `TESTSHOOTPAPER`** (5.4), nur unter einem für den produktiven Bedienfall sprechenden Namen: kein `shot`-Telegramm, kein Zähler-Inkrement, kein Abschluss-Telegramm (siehe 7.5) | `{"type":"ok","action":"targetchange"}` oder `{"type":"error","msg":"paper feed busy"}` |
+| `ACTION TARGETCHANGE` | Scheibenwechsel/Papiervorschub (neue Scheibe, Probe → Wertung) um `PAPERFEED` mm: kein `shot`-Telegramm, kein Zähler-Inkrement, kein Abschluss-Telegramm (siehe 7.5). **Seit Rev 4.22.0:** bei `PAPERAUTO=0` kein Vorschub; läuft gerade ein Vorschub, wird der Scheibenwechsel vorgemerkt und direkt danach ausgeführt (höchstens einer, manuelles Einfädeln verwirft ihn) | `{"type":"ok","action":"targetchange","state":"started"}`, `..."state":"queued"}`, `..."state":"skipped","reason":"paperauto"}` oder (nur während des manuellen Einfädelns) `{"type":"error","msg":"paper feed busy"}` |
 
 `ACTION LIGHT`-Zustand ist **nicht NVS-persistent** - nach jedem Reboot
 (auch nach `NET`-bedingtem Auto-Reboot, siehe 5.6) ist die Beleuchtung immer
@@ -1162,6 +1170,13 @@ Entfernungskorrekturen `DIST0..DIST5`, seit Rev 4.20.0 statt der Timing-Offsets
   Überlappung). `TESTSHOOTPAPER` bleibt zusätzlich für Diagnosezwecke
   bestehen - beide Befehle sind austauschbar, nur die Namensgebung
   unterscheidet sich.
+- **Seit Rev 4.22.0** unterscheiden sich die beiden: `ACTION TARGETCHANGE`
+  beachtet `PAPERAUTO` (bei 0 kein Vorschub, `"state":"skipped"`) und wird
+  bei laufendem Vorschub vorgemerkt statt abgelehnt (`"state":"queued"`).
+  Der Host kann den Befehl also bei jeder neuen Scheibe und beim Umschalten
+  Probe → Wertung einfach senden, ohne `PAPERAUTO` vorher abzufragen oder
+  bei `busy` zu wiederholen. `TESTSHOOTPAPER` verhält sich wie bisher
+  (unabhängig von `PAPERAUTO`, `"paper feed busy"` bei Überlappung).
 
 ### 7.6 Netzwerk-Sicherheitsnetz (seit Rev 4.9.0)
 

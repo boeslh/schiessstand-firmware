@@ -50,6 +50,8 @@
   #define PAPER_SW_REV_PIN    17
   #define LIGHT_PIN           22
   #define DHT_PIN             15
+  #define LINK_TX_PIN         33    // Serial-to-Ethernet-Adapter, siehe Layout 1.0
+  #define LINK_RX_PIN         32
 
 #elif BOARD_LAYOUT == BOARD_LAYOUT_1_0
   #define BOARD_NAME          "1.0"
@@ -67,6 +69,11 @@
   #define PAPER_SW_REV_PIN    17
   #define LIGHT_PIN           22
   #define DHT_PIN             15
+  // Serial-to-Ethernet-Adapter (UART2, Rev 4.23.0, SET TRANSPORTMODE):
+  // ESP32-TX -> RX des Adapters, ESP32-RX <- TX des Adapters, GND verbinden.
+  // Pegel 3,3 V - ein 5-V-Adapter braucht einen Pegelwandler.
+  #define LINK_TX_PIN         33
+  #define LINK_RX_PIN         32
 
 #else
   #error "Unbekanntes BOARD_LAYOUT - siehe include/board_layout.h"

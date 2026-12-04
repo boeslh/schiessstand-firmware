@@ -1,6 +1,50 @@
 /*
  * ============================================================================
  *  Elektronischer Schießstand – ESP32 Firmware
+ *  Rev 4.24.0 – Firmware-Update ueber die Befehlsverbindung (OTA), auf TCP,
+ *              Adapter-UART und USB gleich:
+ *              - OTA BEGIN <groesse> <sha256> / OTA DATA <offset> <base64>
+ *                (max. 768 Byte je Block, Quittung nur an den Absender) /
+ *                OTA END / OTA CONFIRM / OTA ABORT / OTA STATUS. Host-Werkzeug:
+ *                tools/ota_update.py.
+ *              - Das Image geht in die freie App-Partition (Standard-
+ *                Partitionierung, 2 x 1,25 MB); umgeschaltet wird erst nach
+ *                Pruefung von Groesse, SHA-256 und Kennung (FW_ID_MARKER,
+ *                "~FWID:schiessstand:<version>;" - Images ohne Kennung, also
+ *                auch Firmware vor 4.24.0, werden abgelehnt).
+ *              - Ruecksprung: ohne OTA CONFIRM binnen 3 min nach dem
+ *                Neustart oder nach 3 Neustarts ohne CONFIRM startet wieder
+ *                die vorherige Firmware (NVS ota_pnd/ota_prev/ota_boots/
+ *                ota_res).
+ *              - Nur ueber USB oder signiert (Adapter mit LINKAUTH=0 und TCP
+ *                ohne PSK: nur OTA STATUS). Nicht waehrend CAL START,
+ *                TESTMODE/LEVELMODE oder Papiervorschub; waehrend der
+ *                Uebertragung werden Schuesse verworfen.
+ *              - Befehlszeilen bis 1100 Zeichen, RX-Puffer USB/Adapter 2048.
+ * ============================================================================
+ *
+ *  Rev 4.23.0 –Serial-to-Ethernet-Adapter als zweiter Ausgabeweg:
+ *              - Adapter-UART = UART2 auf LINK_TX_PIN 33 / LINK_RX_PIN 32
+ *                (board_layout.h), getrennt von der USB-Konsole (GPIO1/3).
+ *                Dort NUR JSON-Telegramme, signiert wie TCP; Befehle werden
+ *                wie bei TCP geprueft, kein Echo. SET LINKBAUD (Default
+ *                115200). SET LINKAUTH=0 schaltet die Signatur auf dem
+ *                Adapter ab (Ausgang unsigniert, Befehle ohne Pruefung).
+ *              - SET TRANSPORTMODE=WLAN|HYBRID|SERIAL (Default WLAN): WLAN =
+ *                nur TCP, HYBRID = TCP + Adapter, SERIAL = nur Adapter, WLAN
+ *                abgeschaltet. Wirkt nach REBOOT und faellt unter das Netz-
+ *                Sicherheitsnetz (NET CONFIRM, sonst Ruecksprung). Antworten
+ *                auf Befehle vom Adapter gehen immer dorthin zurueck.
+ *              - Lebenszeichen {"type":"alive","n":..} alle 30 s auf dem
+ *                Adapter (HYBRID/SERIAL), Quittung per "ALIVE <n>". Bei
+ *                SERIAL steuert das das Licht: nach Boot 3 s an, danach an,
+ *                solange quittiert wird, aus nach 2 fehlenden Quittungen.
+ *              - CAL START: zu jedem Kalibrierschuss immer ein raw-Telegramm
+ *                (auch bei RAWLOG=0).
+ *              - status/confignet: "transport", confignet zusaetzlich
+ *                transport_active/link_baud/link_host_ok.
+ * ============================================================================
+ *
  *  Rev 4.22.0 – ACTION TARGETCHANGE fuer den Scheibenwechsel (neue Scheibe,
  *              Probe -> Wertung):
  *              - bei PAPERAUTO=0 kein Vorschub, Antwort "state":"skipped"
@@ -1176,6 +1220,10 @@
 #include "esp_mac.h"               // esp_read_mac() - Basis-MAC als Geraete-ID,
                                     // unabhaengig vom WLAN-Zustand (siehe deviceMac)
 #include <mbedtls/md.h>            // HMAC-SHA256 fuer die TCP-Authentifizierung
+#include <mbedtls/sha256.h>        // OTA: Pruefsumme des Images (Rev 4.24.0)
+#include <mbedtls/base64.h>        // OTA: Datenbloecke (OTA DATA)
+#include <Update.h>                // OTA: Schreiben in die freie App-Partition
+#include "esp_ota_ops.h"           // OTA: Partitionen, Ruecksprung
                                     // (siehe AUTH_PSK_DEFAULT_HEX/computeAuthTag) -
                                     // im ESP32-Arduino-Core bereits enthalten,
                                     // Hardware-SHA-Beschleunigung -> vernachlaessigbare
@@ -1192,7 +1240,7 @@
 // Konstanten & Werks-Defaults (greifen nur bei leerem NVS)
 // ---------------------------------------------------------------------------
 
-#define FW_VERSION   "4.22.0"
+#define FW_VERSION   "4.24.0"
 #define SERIAL_BAUD  115200
 #define NVS_NS       "schiessstd"     // NVS-Namespace
 
@@ -1214,6 +1262,24 @@
 // armNetWatchdogIfNeeded()/serviceNetWatchdog()), bevor die zuletzt
 // bestaetigte Netzwerkkonfiguration automatisch wiederhergestellt wird.
 #define NET_CONFIRM_TIMEOUT_MS  180000UL   // 3 Minuten
+
+// Ausgabeweg der Telegramme (SET TRANSPORTMODE, Rev 4.23.0):
+//  WLAN   = nur TCP ueber WLAN (Default, Verhalten wie bis Rev 4.22)
+//  HYBRID = TCP ueber WLAN UND Adapter-UART (Serial-to-Ethernet)
+//  SERIAL = nur Adapter-UART, WLAN ist abgeschaltet
+// Die USB-Konsole (Serial, GPIO1/3) gibt unabhaengig davon alles aus.
+#define TRANSPORT_WLAN     0
+#define TRANSPORT_HYBRID   1
+#define TRANSPORT_SERIAL   2
+// Adapter-UART (UART2 auf LINK_TX_PIN/LINK_RX_PIN, board_layout.h)
+#define LINK_BAUD_DEFAULT  115200UL
+#define LINK_TX_BUF        8192     // Sendepuffer: shot + raw passen ohne Warten
+#define LINK_RX_BUF        2048     // Rev 4.24.0: Platz fuer eine OTA-DATA-Zeile
+// Lebenszeichen auf dem Adapter-UART ("alive", vom Host mit ALIVE zu
+// quittieren) und Lichtsteuerung bei TRANSPORTMODE=SERIAL
+#define LINK_ALIVE_PERIOD_MS  30000UL
+#define LINK_ALIVE_MAX_MISS   2        // so viele unquittierte -> Host gilt als weg
+#define LINK_BOOT_LIGHT_MS    3000UL   // Licht nach dem Boot (SERIAL)
 
 // Luft-Mikrofone: LM339-Frontend, 3 pro Seitenwand (links/rechts)
 #define NUM_AIR        6
@@ -1544,6 +1610,13 @@ struct DeviceConfig {
     String   dns;           // "" → Gateway als DNS verwenden
     String   pskHex;        // TCP-Authentifizierung, siehe AUTH_PSK_DEFAULT_HEX
                             // (SET PSK) - "" = Signieren/Pruefen aus
+    uint8_t  transportMode; // TRANSPORT_WLAN/HYBRID/SERIAL (SET TRANSPORTMODE,
+                            // Default WLAN, Rev 4.23.0, wirkt nach REBOOT)
+    bool     linkAuth;      // Signatur auf dem Adapter-UART (SET LINKAUTH,
+                            // Default 1): 0 = Ausgang unsigniert, Befehle
+                            // ohne Pruefung - wirkt sofort
+    uint32_t linkBaud;      // Baudrate des Adapter-UART (SET LINKBAUD,
+                            // Default 115200, wirkt nach REBOOT)
 };
 
 static DeviceConfig cfg;
@@ -1641,6 +1714,10 @@ static void loadConfig()
     cfg.subnet     = prefs.getString("subnet", "255.255.255.0");
     cfg.dns        = prefs.getString("dns", "");
     cfg.pskHex     = prefs.getString("psk", AUTH_PSK_DEFAULT_HEX);
+    cfg.transportMode = prefs.getUChar("transport", TRANSPORT_WLAN);
+    if (cfg.transportMode > TRANSPORT_SERIAL) cfg.transportMode = TRANSPORT_WLAN;
+    cfg.linkBaud   = prefs.getUInt("link_baud", LINK_BAUD_DEFAULT);
+    cfg.linkAuth   = prefs.getBool("link_auth", true);
     prefs.end();
     applyPskHex(cfg.pskHex);
 }
@@ -1805,6 +1882,8 @@ static void armNetWatchdogIfNeeded()
     prefs.putString("gw_prv", cfg.gateway);
     prefs.putString("subnet_prv", cfg.subnet);
     prefs.putString("dns_prv", cfg.dns);
+    prefs.putUChar("transport_prv", cfg.transportMode);   // Rev 4.23.0
+    prefs.putUInt("lbaud_prv", cfg.linkBaud);
     prefs.putBool("net_pnd", true);
     prefs.end();
     netSnapshotArmedThisBoot = true;
@@ -2514,6 +2593,61 @@ static void txBufPush(const char *line)
 // Korrelations-ID tragen. -1 = kein Befehl mit Suffix in Bearbeitung.
 static long pendingCorrId = -1;
 
+// ---------------------------------------------------------------------------
+// Adapter-UART fuer einen Serial-to-Ethernet-Adapter (Rev 4.23.0)
+// ---------------------------------------------------------------------------
+// UART2 auf eigenen Pins (LINK_TX_PIN/LINK_RX_PIN), getrennt von der USB-
+// Konsole: dort laufen NUR JSON-Telegramme (jede Zeile beginnt mit "{" bzw.
+// bei gesetztem PSK mit "<16 Hex> {"), keine "#"-Konsolenzeilen, kein
+// LEVELMODE-/TESTMODE-Text und keine Boot-Meldungen. Signiert und geprueft
+// wird wie bei TCP (der Adapter macht den UART im Netz erreichbar). Kein
+// Echo, Zeilenende "\n".
+static HardwareSerial linkSerial(2);
+// Aktiver Ausgabeweg = beim Boot geladenes SET TRANSPORTMODE (ein spaeteres
+// SET aendert nur den gespeicherten Wert, wirksam nach REBOOT)
+static uint8_t  transportActive = TRANSPORT_WLAN;
+static bool     cmdFromLink     = false;  // handleCommand() bearbeitet gerade einen Befehl vom Adapter
+// Herkunft des gerade bearbeiteten Befehls (Rev 4.24.0, gesetzt in
+// handleCommand()) und Antwort nur auf diesen Kanal (emitOnlySrc >= 0, fuer
+// die vielen OTA-DATA-Quittungen, siehe emitLine())
+#define CMD_SRC_USB   0
+#define CMD_SRC_TCP   1
+#define CMD_SRC_LINK  2
+static uint8_t  cmdSrc          = CMD_SRC_USB;
+static int8_t   emitOnlySrc     = -1;
+static uint32_t linkAliveSeq    = 0;      // Nummer des letzten "alive"
+static bool     linkAlivePending = false; // letztes "alive" noch nicht quittiert
+static uint8_t  linkAliveMisses = 0;      // unquittierte "alive" in Folge
+static bool     linkHostOk      = false;  // Host hat zuletzt quittiert
+static uint32_t linkNextAliveMs = 0;
+
+// Telegramme auf den Adapter: TRANSPORTMODE HYBRID/SERIAL; Antworten auf
+// einen Befehl vom Adapter immer (auch bei WLAN, z.B. fuer SET TRANSPORTMODE)
+static inline bool linkOutputOn()
+{
+    return transportActive != TRANSPORT_WLAN || cmdFromLink;
+}
+
+// Eine Zeile (ohne Zeilenende) signiert auf den Adapter schreiben.
+// authTag: bereits berechnetes Tag oder nullptr (wird dann hier berechnet).
+static void linkWriteLine(const char *line, size_t len, const char *authTag)
+{
+    if (len == 0 || line[0] != '{') return;   // nur JSON-Telegramme
+    char tag[AUTH_TAG_HEX_LEN + 1];
+    if (authPskLen > 0 && cfg.linkAuth) {   // SET LINKAUTH=0: unsigniert
+        if (!authTag) { computeAuthTag((const uint8_t *)line, len, tag); authTag = tag; }
+        linkSerial.write((const uint8_t *)authTag, AUTH_TAG_HEX_LEN);
+        linkSerial.write((const uint8_t *)" ", 1);
+    }
+    linkSerial.write((const uint8_t *)line, len);
+    linkSerial.write((const uint8_t *)"\n", 1);
+}
+
+static const char *transportName(uint8_t m)
+{
+    return m == TRANSPORT_SERIAL ? "serial" : (m == TRANSPORT_HYBRID ? "hybrid" : "wlan");
+}
+
 static void emitLine(const char *line)
 {
     // Trailer des Aufrufers (falls vorhanden) abschneiden und einheitlich
@@ -2545,10 +2679,32 @@ static void emitLine(const char *line)
         len  = (size_t)n;
     }
 
+    // Antwort nur auf einen Kanal (Rev 4.24.0, OTA-Quittungen): kein
+    // Offline-Puffer, keine Ausgabe auf den anderen Kanaelen
+    if (emitOnlySrc >= 0) {
+        if (emitOnlySrc == CMD_SRC_USB) {
+            Serial.write((const uint8_t *)line, len);
+            Serial.print("\r\n");
+        } else if (emitOnlySrc == CMD_SRC_LINK) {
+            linkWriteLine(line, len, nullptr);
+        } else if (tcp.connected()) {
+            if (authPskLen > 0) {
+                char tag[AUTH_TAG_HEX_LEN + 1];
+                computeAuthTag((const uint8_t *)line, len, tag);
+                tcp.write((const uint8_t *)tag, AUTH_TAG_HEX_LEN);
+                tcp.write((const uint8_t *)" ", 1);
+            }
+            tcp.write((const uint8_t *)line, len);
+            tcp.print('\n');
+        }
+        return;
+    }
+
     Serial.write((const uint8_t *)line, len);
     Serial.print("\r\n");
 
-    if (!wifiEnabled) return;
+    const bool toLink = linkOutputOn() && len > 0 && line[0] == '{';
+    if (!wifiEnabled && !toLink) return;
 
     // TCP-Ausgang signieren, falls ein Schluessel konfiguriert ist (Serial
     // oben bleibt bewusst UNSIGNIERT, siehe Dateikopf zu AUTH_PSK_DEFAULT_HEX).
@@ -2568,6 +2724,11 @@ static void emitLine(const char *line)
     char authTag[AUTH_TAG_HEX_LEN + 1];
     const bool signOutgoing = (authPskLen > 0);
     if (signOutgoing) computeAuthTag((const uint8_t *)line, len, authTag);
+
+    // Adapter-UART (Rev 4.23.0): ohne Verbindungszustand, daher ohne
+    // Offline-Puffer - Luecken erkennt der Host an "seq"
+    if (toLink) linkWriteLine(line, len, signOutgoing ? authTag : nullptr);
+    if (!wifiEnabled) return;
 
     if (tcp.connected()) {
         while (!txBufEmpty() && tcp.connected()) {
@@ -2685,12 +2846,12 @@ static void sendStatus()
              "\"mac\":\"%s\",\"lane\":%u,"
              "\"uptime_s\":%llu,\"shots\":%u,\"window_ms\":%u,"
              "\"debounce_ms\":%u,\"mics\":%d,"
-             "\"buffered\":%u,\"test_mode\":%d%s%s}\n",
+             "\"buffered\":%u,\"test_mode\":%d,\"transport\":\"%s\"%s%s}\n",
              FW_VERSION, deviceMac, cfg.lane,
              (unsigned long long)(esp_timer_get_time() / 1000000ULL),
              shotCounter, cfg.windowMs, cfg.debounceMs, NUM_AIR,
              (unsigned)((txHead - txTail + TXBUF_SLOTS) % TXBUF_SLOTS),
-             testMode ? 1 : 0, capBuf, sndBuf);
+             testMode ? 1 : 0, transportName(transportActive), capBuf, sndBuf);
     emitLine(line);
 }
 
@@ -2799,20 +2960,24 @@ static void sendShowNetConfig()
     } else {
         snprintf(netPendBuf, sizeof(netPendBuf), ",\"net_pending\":false");
     }
-    char line[500];
+    char line[640];
     int  n = snprintf(line, sizeof(line),
           "{\"type\":\"confignet\",\"mac\":\"%s\",\"ssid\":\"%s\",\"pass\":\"%s\","
           "\"host\":\"%s\",\"port\":%u,"
           "\"static_ip\":%d,\"ip\":\"%s\",\"gateway\":\"%s\","
           "\"subnet\":\"%s\",\"dns\":\"%s\","
-          "\"wifi_ip\":\"%s\",\"tcp_connected\":%s%s}\n",
+          "\"wifi_ip\":\"%s\",\"tcp_connected\":%s,"
+          "\"transport\":\"%s\",\"transport_active\":\"%s\",\"link_baud\":%lu,"
+          "\"link_auth\":%d,\"link_host_ok\":%d%s}\n",
           deviceMac,
           cfg.ssid.c_str(),
           cfg.pass.length() ? "****" : "",
           cfg.host.c_str(), cfg.port,
           cfg.staticIP ? 1 : 0, cfg.ip.c_str(), cfg.gateway.c_str(),
           cfg.subnet.c_str(), cfg.dns.c_str(),
-          wifiIp, tcp.connected() ? "true" : "false", netPendBuf);
+          wifiIp, tcp.connected() ? "true" : "false",
+          transportName(cfg.transportMode), transportName(transportActive),
+          (unsigned long)cfg.linkBaud, cfg.linkAuth ? 1 : 0, linkHostOk ? 1 : 0, netPendBuf);
     (void)n;
     emitLine(line);
 }
@@ -4067,9 +4232,16 @@ static int rawCollect(const uint32_t *cc, const uint32_t *us, int ringLen,
 // wird der shot im Offline-Puffer gehalten und spaeter nachgeliefert, das
 // raw-Telegramm aber nicht (nur Serial) - dann 0, sonst wartete der Host
 // beim Nachliefern vergeblich. Ohne WLAN gehen beide nur ueber Serial: 1.
+//
+// Rev 4.23.0: Rohdaten bei SET RAWLOG=1 ODER waehrend CAL START (dort immer,
+// damit die Kalibrierschuesse nachtraeglich auswertbar sind). Wird zu Beginn
+// von processShot()/processShotAnchored() gesetzt - calActive selbst kann
+// waehrend der Auswertung (letzter Kalibrierschuss) schon false werden.
+static bool shotRawWanted = false;
+
 static bool rawWillFollow()
 {
-    return cfg.rawLog && (!wifiEnabled || tcp.connected());
+    return shotRawWanted && (!wifiEnabled || tcp.connected());
 }
 
 // refCC: Zeitnullpunkt (CLASSIC: erste Flanke wie air_ns, RIM: Piezo).
@@ -4466,6 +4638,7 @@ static void processShot()
     const bool wasSynthetic = syntheticShotPending;
     syntheticShotPending = false;
     const char *synSuffix = wasSynthetic ? ",\"synthetic\":1" : "";
+    shotRawWanted = cfg.rawLog || calActive;   // Rev 4.23.0, siehe rawWillFollow()
 
     uint32_t localAirCC[NUM_AIR][AIR_MAX_EDGES];
     uint8_t  localAirN[NUM_AIR];
@@ -4797,8 +4970,9 @@ static void processShot()
     // SET RAWLOG=1 (Rev 4.16.0): Rohdaten fuer den Server-Simulator. Fenster
     // wie in loop() (Sammelfenster, bei Piezo bis PIEZOMAX+200us) plus ein
     // Vorlauf wie bei ALGO=RIM, damit auch Flanken VOR dem Fenster-Start
-    // (Muendungsknall, Sperrzeit) sichtbar sind.
-    if (cfg.rawLog) {
+    // (Muendungsknall, Sperrzeit) sichtbar sind. Seit Rev 4.23.0 auch
+    // waehrend CAL START (shotRawWanted).
+    if (shotRawWanted) {
         float postNs = (float)cfg.windowMs * 1.0e6f;
         if (cfg.usePiezo) postNs = fmaxf(postNs, ((float)cfg.piezoMaxUs + 200.0f) * 1000.0f);
         emitRawTelegram("classic", localFirstAirCC,
@@ -4905,6 +5079,7 @@ static void processShotAnchored(bool fromWindow)
     const bool wasSynthetic = syntheticShotPending;
     syntheticShotPending = false;
     const char *synSuffix = wasSynthetic ? ",\"synthetic\":1" : "";
+    shotRawWanted = cfg.rawLog || calActive;   // Rev 4.23.0, siehe rawWillFollow()
 
     // Ringpuffer-Kopie liegt seit Rev 4.14.0 in edgeSnap (static, samt den
     // fallenden Flanken fuer die Pulsbreiten) statt auf dem Loop-Stack.
@@ -5110,7 +5285,8 @@ static void processShotAnchored(bool fromWindow)
 
     // SET RAWLOG=1 (Rev 4.16.0): Rohdaten fuer den Server-Simulator, Fenster
     // = Kandidatenfenster oben, Nullpunkt = Bezug (Piezo bzw. erste Flanke).
-    if (cfg.rawLog) {
+    // Seit Rev 4.23.0 auch waehrend CAL START (shotRawWanted).
+    if (shotRawWanted) {
         emitRawTelegram("rim", refCC, preNs, postNs, refPiezoSeen, piezoRelNs, refUs, synSuffix);
     }
 }
@@ -5142,8 +5318,27 @@ static void sendHelp()
         "#   SET SENDREJECT=<0|1>     0 (Default): reject-Telegramme nur ueber Serial, ohne",
         "#                            seq (Stand-PC sieht keine seq-Luecken); 1: auch per",
         "#                            TCP, mit fortlaufender seq wie shot",
+        "#   SET TRANSPORTMODE=<WLAN|HYBRID|SERIAL>  Weg der Telegramme (Default WLAN,",
+        "#                            wirkt nach REBOOT, NET CONFIRM noetig): WLAN = nur",
+        "#                            TCP; HYBRID = TCP und Adapter-UART; SERIAL = nur",
+        "#                            Adapter-UART, WLAN aus. Adapter-UART = UART2 (TX",
+        "#                            GPIO33, RX GPIO32) fuer Serial-to-Ethernet, nur",
+        "#                            JSON, signiert wie TCP. Die USB-Konsole gibt immer",
+        "#                            alles aus",
+        "#   SET LINKBAUD=<9600-921600>  Baudrate des Adapter-UART (Default 115200,",
+        "#                            wirkt nach REBOOT, NET CONFIRM noetig)",
+        "#   SET LINKAUTH=<0|1>       Signatur auf dem Adapter-UART (Default 1): 0 =",
+        "#                            Telegramme unsigniert, Befehle ohne Pruefung",
+        "#                            (jeder im LAN kann dann Befehle senden). Wirkt",
+        "#                            sofort, die ok-Antwort noch mit dem alten Wert",
+        "#   ALIVE [<n>]              Quittung des Host fuer das Lebenszeichen",
+        "#                            {\"type\":\"alive\"} (alle 30 s auf dem Adapter-UART",
+        "#                            bei HYBRID/SERIAL), ohne Antwort. Bei SERIAL: Licht",
+        "#                            nach Boot 3 s an, dann an solange quittiert wird,",
+        "#                            aus nach 2 fehlenden Quittungen",
         "#   SHOWNET                  Netzwerkkonfiguration (SSID/Pass/Host/Port/eigene IP)",
-        "#                            UND Live-Verbindungsstatus (wifi_ip/tcp_connected)",
+        "#                            UND Live-Verbindungsstatus (wifi_ip/tcp_connected,",
+        "#                            transport, link_host_ok)",
         "# NET-Befehle (Sicherheitsnetz fuer Netzwerk-Fernkonfiguration):",
         "#   NET STATUS               zeigt, ob eine Netzwerkaenderung auf Bestaetigung",
         "#                            wartet (und ggf. verbleibende Zeit bis zum",
@@ -5157,6 +5352,21 @@ static void sendHelp()
         "#                            kein NET CONFIRM gesendet, stellt der ESP32 die",
         "#                            zuletzt bestaetigte Konfiguration automatisch wieder",
         "#                            her und startet neu)",
+        "# OTA-Befehle (Firmware-Update ueber die Befehlsverbindung, tools/ota_update.py):",
+        "#   OTA STATUS               Zustand, laufende Firmware/Partition, max. Groesse,",
+        "#                            Ergebnis des letzten Updates",
+        "#   OTA BEGIN <groesse> <sha256>  startet ein Update (nicht waehrend CAL, Test-",
+        "#                            modus oder Papiervorschub)",
+        "#   OTA DATA <offset> <base64>  ein Block (max. 768 Byte), Quittung",
+        "#                            {\"type\":\"ota\",\"ack\":<offset>} nur an den Absender",
+        "#   OTA END                  prueft Groesse/SHA-256/Kennung, schaltet um und",
+        "#                            startet neu",
+        "#   OTA CONFIRM              bestaetigt die neue Firmware - ohne CONFIRM binnen",
+        "#                            3 min (oder nach 3 Neustarts) Ruecksprung auf die",
+        "#                            vorherige Firmware",
+        "#   OTA ABORT                bricht ein laufendes Update ab",
+        "#                            Ausser STATUS nur ueber USB oder signiert (nicht",
+        "#                            bei LINKAUTH=0 ueber den Adapter)",
         "# Korrelations-ID: jeder Befehl kann mit \" #<id>\" enden (z.B. SET LANE=2 #7)",
         "# - die Antwort(en) auf GENAU diesen Befehl tragen dann zusaetzlich \"corr\":<id>",
         "#",
@@ -5309,7 +5519,8 @@ static void sendHelp()
         "#                            (x_um_pre/y_um_pre/precision_um_pre/cluster_hits_pre)",
         "#   SET RAWLOG=<0|1>         Zu jedem gueltigen Schuss ein \"raw\"-Telegramm mit",
         "#                            allen unkorrigierten Flanken und Parametern fuer",
-        "#                            den Server-Simulator (Default 0)",
+        "#                            den Server-Simulator (Default 0). Waehrend CAL START",
+        "#                            wird raw immer gesendet",
         "#   TESTSHOOT [<z_mm>]        Synthetischer Testschuss zum Pruefen der Kommunikation:",
         "#                            waehlt x/y zufaellig in [-z_mm, +z_mm] (Default 25.0 =",
         "#                            gesamte LG-Scheibe), erzeugt dazu passende Rohlaufzeiten",
@@ -5379,6 +5590,38 @@ static bool handleSet(const String &raw)
         armNetWatchdogIfNeeded();
         cfg.port = (uint16_t)p; saveVal<uint16_t>("port", cfg.port);
         emitf("{\"type\":\"ok\",\"set\":\"port\",\"reboot_required\":true}\n");
+    } else if (key == "TRANSPORTMODE") {
+        // Rev 4.23.0. Wirkt nach REBOOT und faellt wie SSID/HOST/... unter das
+        // Netzwerk-Sicherheitsnetz (NET CONFIRM binnen 3 min, sonst zurueck)
+        String v = val; v.toUpperCase(); v.trim();
+        uint8_t m;
+        if      (v == "WLAN")   m = TRANSPORT_WLAN;
+        else if (v == "HYBRID") m = TRANSPORT_HYBRID;
+        else if (v == "SERIAL") m = TRANSPORT_SERIAL;
+        else { emitLine("{\"type\":\"error\",\"msg\":\"transportmode WLAN|HYBRID|SERIAL\"}\n"); return true; }
+        armNetWatchdogIfNeeded();
+        cfg.transportMode = m; saveVal<uint8_t>("transport", m);
+        emitf("{\"type\":\"ok\",\"set\":\"transportmode\",\"value\":\"%s\",\"reboot_required\":true%s}\n",
+              v.c_str(),
+              (m != TRANSPORT_WLAN && (authPskLen == 0 || !cfg.linkAuth))
+                  ? ",\"warn\":\"no psk - adapter commands unauthenticated\"" : "");
+    } else if (key == "LINKBAUD") {
+        long b = val.toInt();
+        if (b < 9600 || b > 921600) { emitLine("{\"type\":\"error\",\"msg\":\"linkbaud 9600-921600\"}\n"); return true; }
+        armNetWatchdogIfNeeded();
+        cfg.linkBaud = (uint32_t)b; saveVal<uint32_t>("link_baud", cfg.linkBaud);
+        emitf("{\"type\":\"ok\",\"set\":\"linkbaud\",\"value\":%lu,\"reboot_required\":true}\n",
+              (unsigned long)cfg.linkBaud);
+    } else if (key == "LINKAUTH") {
+        // Wirkt sofort - die ok-Antwort geht noch mit der BISHERIGEN
+        // Einstellung raus, damit der Host sie sicher annimmt
+        long v = val.toInt();
+        if (val != "0" && val != "1") { emitLine("{\"type\":\"error\",\"msg\":\"linkauth 0|1\"}\n"); return true; }
+        saveVal<bool>("link_auth", v == 1);
+        emitf("{\"type\":\"ok\",\"set\":\"linkauth\",\"value\":%ld%s}\n", v,
+              (v == 0 && transportActive != TRANSPORT_WLAN)
+                  ? ",\"warn\":\"adapter commands unauthenticated\"" : "");
+        cfg.linkAuth = (v == 1);
     } else if (key == "LANE") {
         long l = val.toInt();
         if (l < 1 || l > 999) { emitLine("{\"type\":\"error\",\"msg\":\"lane 1-999\"}\n"); return true; }
@@ -6095,6 +6338,405 @@ static void handleTestShoot(float zMm)
           zMm, xUm, yUm);
 }
 
+// ---------------------------------------------------------------------------
+// Firmware-Update ueber die Befehlsverbindung (OTA, Rev 4.24.0)
+// ---------------------------------------------------------------------------
+// Ablauf (Host -> ESP32, auf TCP, Adapter-UART oder USB):
+//   OTA BEGIN <groesse> <sha256-hex>   -> {"type":"ok","cmd":"ota_begin",...}
+//   OTA DATA <offset> <base64>         -> {"type":"ota","ack":<neuer offset>}
+//   ...                                   (nur an den sendenden Kanal)
+//   OTA END                            -> {"type":"ok","cmd":"ota_end",...},
+//                                         danach Neustart in die neue Firmware
+//   OTA CONFIRM                        binnen OTA_CONFIRM_TIMEOUT_MS nach dem
+//                                         Neustart, sonst Ruecksprung
+// Das Image wird in die freie App-Partition geschrieben; erst nach
+// erfolgreicher Pruefung (Groesse, SHA-256, Kennung) wird umgeschaltet. Ein
+// Abbruch laesst die laufende Firmware unberuehrt.
+//
+// Kennung: jedes Image dieser Firmware enthaelt FW_ID_MARKER. OTA END
+// lehnt Images ohne diese Kennung ab (z.B. versehentlich bootloader.bin oder
+// ein anderes Projekt) und meldet die Version aus der Kennung. Das erste
+// Zeichen von OTA_ID_PREFIX kommt im Rest des Praefix nicht vor - die
+// Suche ueber Blockgrenzen (otaScanMarker()) kommt so ohne Ruecksetztabelle
+// aus.
+#define OTA_ID_PREFIX            "~FWID:schiessstand:"
+static const char FW_ID_MARKER[] = OTA_ID_PREFIX FW_VERSION ";";
+
+#define OTA_CHUNK_MAX            768        // Bytes je OTA DATA (= 1024 Zeichen Base64)
+#define OTA_IDLE_TIMEOUT_MS      30000UL    // Abbruch ohne OTA DATA
+#define OTA_CONFIRM_TIMEOUT_MS   180000UL   // 3 min fuer OTA CONFIRM nach Neustart
+#define OTA_MAX_BOOTS            3          // Neustarts ohne CONFIRM -> Ruecksprung
+
+// Ergebnis des letzten Updates (NVS "ota_res", OTA STATUS "last")
+#define OTA_RES_NONE             0
+#define OTA_RES_CONFIRMED        1
+#define OTA_RES_RB_TIMEOUT       2   // kein OTA CONFIRM binnen 3 min
+#define OTA_RES_RB_BOOTS         3   // neue Firmware startet wiederholt neu
+#define OTA_RES_RB_BOOTLOADER    4   // Bootloader hat die alte Firmware gestartet
+
+static bool     otaActive          = false;  // Image wird gerade empfangen
+static uint8_t  otaSrc             = CMD_SRC_USB;
+static uint32_t otaSize            = 0;
+static uint32_t otaWritten         = 0;
+static uint32_t otaLastMs          = 0;
+static uint8_t  otaShaWant[32];
+static mbedtls_sha256_context otaSha;
+static uint8_t  otaMarkPos         = 0;      // Fortschritt in OTA_ID_PREFIX
+static char     otaImgVer[16]      = "";     // Version aus der Kennung des Images
+static uint8_t  otaVerLen          = 0;
+static bool     otaVerCapture      = false;
+
+static bool     otaConfirmArmed    = false;  // neue Firmware wartet auf OTA CONFIRM
+static uint32_t otaConfirmDeadlineMs = 0;
+static uint8_t  otaLastResult      = OTA_RES_NONE;
+
+static const char *otaResultName(uint8_t r)
+{
+    switch (r) {
+        case OTA_RES_CONFIRMED:     return "confirmed";
+        case OTA_RES_RB_TIMEOUT:    return "rollback_timeout";
+        case OTA_RES_RB_BOOTS:      return "rollback_boots";
+        case OTA_RES_RB_BOOTLOADER: return "rollback_bootloader";
+        default:                    return "none";
+    }
+}
+
+static const char *otaRunningLabel()
+{
+    const esp_partition_t *p = esp_ota_get_running_partition();
+    return p ? p->label : "?";
+}
+
+// Zurueck in die vorherige Firmware (Partition aus NVS "ota_prev") und
+// Neustart. Kehrt nur zurueck, wenn die Partition nicht umschaltbar ist.
+static void otaRollback(uint8_t reason)
+{
+    prefs.begin(NVS_NS, false);
+    String prev = prefs.getString("ota_prev", "");
+    prefs.putBool("ota_pnd", false);
+    prefs.putUChar("ota_boots", 0);
+    prefs.putUChar("ota_res", reason);
+    prefs.end();
+    otaConfirmArmed = false;
+    otaLastResult   = reason;
+    const esp_partition_t *p = prev.length() > 0
+        ? esp_partition_find_first(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_ANY,
+                                   prev.c_str())
+        : nullptr;
+    if (!p || esp_ota_set_boot_partition(p) != ESP_OK) {
+        Serial.printf("# OTA: Ruecksprung nach '%s' nicht moeglich - bleibe auf %s\n",
+                      prev.c_str(), otaRunningLabel());
+        return;
+    }
+    Serial.printf("# OTA: Ruecksprung auf die vorherige Firmware (%s, %s)\n",
+                  prev.c_str(), otaResultName(reason));
+    delay(100);
+    ESP.restart();
+}
+
+// Aus setup(), so frueh wie moeglich: Boot nach einem OTA-Update?
+static void otaBootCheck()
+{
+    prefs.begin(NVS_NS, false);
+    otaLastResult = prefs.getUChar("ota_res", OTA_RES_NONE);
+    const bool pending = prefs.getBool("ota_pnd", false);
+    String prev = prefs.getString("ota_prev", "");
+    uint8_t boots = prefs.getUChar("ota_boots", 0);
+    if (!pending) { prefs.end(); return; }
+
+    if (prev == otaRunningLabel()) {
+        // Die neue Firmware ist gar nicht gestartet (Bootloader hat die alte
+        // genommen) - nur noch aufraeumen
+        prefs.putBool("ota_pnd", false);
+        prefs.putUChar("ota_boots", 0);
+        prefs.putUChar("ota_res", OTA_RES_RB_BOOTLOADER);
+        prefs.end();
+        otaLastResult = OTA_RES_RB_BOOTLOADER;
+        return;
+    }
+    boots++;
+    prefs.putUChar("ota_boots", boots);
+    prefs.end();
+    if (boots > OTA_MAX_BOOTS) {
+        otaRollback(OTA_RES_RB_BOOTS);
+        return;
+    }
+    otaConfirmArmed      = true;
+    otaConfirmDeadlineMs = millis() + OTA_CONFIRM_TIMEOUT_MS;
+    Serial.printf("# OTA: neue Firmware %s - wartet auf OTA CONFIRM (Start %u/%d)\n",
+                  FW_VERSION, (unsigned)boots, OTA_MAX_BOOTS);
+}
+
+static void otaAbort(const char *reason, bool broadcast)
+{
+    if (!otaActive) return;
+    Update.abort();
+    mbedtls_sha256_free(&otaSha);
+    otaActive = false;
+    char line[128];
+    snprintf(line, sizeof(line),
+             "{\"type\":\"ota\",\"state\":\"aborted\",\"reason\":\"%s\",\"written\":%lu}",
+             reason, (unsigned long)otaWritten);
+    if (broadcast) emitLine(line);
+    else {
+        emitOnlySrc = (int8_t)otaSrc;
+        emitLine(line);
+        emitOnlySrc = -1;
+    }
+}
+
+// Sucht FW_ID_MARKER im Datenstrom (auch ueber Blockgrenzen hinweg) und
+// uebernimmt die erste gueltige Version (nur Ziffern und Punkte, mit ";"
+// abgeschlossen) nach otaImgVer. Das Praefix-Literal selbst (gefolgt von
+// einem Nullbyte) wird dabei verworfen.
+static void otaScanMarker(const uint8_t *d, size_t n)
+{
+    static const char prefix[] = OTA_ID_PREFIX;
+    static char cap[sizeof(otaImgVer)];
+    const uint8_t plen = sizeof(prefix) - 1;
+    for (size_t i = 0; i < n && otaImgVer[0] == '\0'; i++) {
+        const char c = (char)d[i];
+        if (otaVerCapture) {
+            if (c == ';' && otaVerLen > 0 && cap[0] >= '0' && cap[0] <= '9') {
+                cap[otaVerLen] = '\0';
+                memcpy(otaImgVer, cap, otaVerLen + 1);   // gefunden
+                otaVerCapture = false;
+                break;
+            }
+            if (((c >= '0' && c <= '9') || c == '.') && otaVerLen < sizeof(cap) - 1) {
+                cap[otaVerLen++] = c;
+                continue;
+            }
+            otaVerCapture = false;   // ungueltig - c unten als moeglichen Anfang pruefen
+            otaMarkPos    = 0;
+        }
+        if (c == prefix[otaMarkPos]) {
+            if (++otaMarkPos == plen) { otaVerCapture = true; otaVerLen = 0; otaMarkPos = 0; }
+        } else {
+            otaMarkPos = (c == prefix[0]) ? 1 : 0;
+        }
+    }
+}
+
+static void otaReplyToSource(const char *line)
+{
+    emitOnlySrc = (int8_t)cmdSrc;
+    emitLine(line);
+    emitOnlySrc = -1;
+}
+
+// OTA-Befehle (nach "OTA "). authed: Befehl kam ueber einen gesicherten Weg
+// (USB oder signiert) - siehe handleCommand().
+static void handleOtaCommand(const String &raw, bool authed)
+{
+    String rest = raw.substring(3);
+    rest.trim();
+    String sub = rest;
+    int sp = rest.indexOf(' ');
+    if (sp >= 0) { sub = rest.substring(0, sp); rest = rest.substring(sp + 1); rest.trim(); }
+    else rest = "";
+    sub.toUpperCase();
+
+    if (sub == "STATUS") {
+        const esp_partition_t *next = esp_ota_get_next_update_partition(nullptr);
+        char line[360];
+        int n = snprintf(line, sizeof(line),
+            "{\"type\":\"ota\",\"state\":\"%s\",\"fw\":\"%s\",\"partition\":\"%s\","
+            "\"max_size\":%lu,\"last\":\"%s\"",
+            otaActive ? "receiving" : (otaConfirmArmed ? "confirm_pending" : "idle"),
+            FW_VERSION, otaRunningLabel(),
+            (unsigned long)(next ? next->size : 0), otaResultName(otaLastResult));
+        if (otaActive)
+            n += snprintf(line + n, sizeof(line) - n, ",\"written\":%lu,\"size\":%lu",
+                          (unsigned long)otaWritten, (unsigned long)otaSize);
+        if (otaConfirmArmed)
+            n += snprintf(line + n, sizeof(line) - n, ",\"confirm_deadline_s\":%lu",
+                          (unsigned long)((otaConfirmDeadlineMs - millis()) / 1000UL));
+        snprintf(line + n, sizeof(line) - n, "}");
+        emitLine(line);
+        return;
+    }
+
+    // Alles Weitere aendert die Firmware: nur ueber einen gesicherten Weg
+    if (!authed) {
+        emitLine("{\"type\":\"error\",\"msg\":\"ota requires auth\"}");
+        return;
+    }
+
+    if (sub == "CONFIRM") {
+        if (!otaConfirmArmed) {
+            emitLine("{\"type\":\"error\",\"msg\":\"no pending update\"}");
+            return;
+        }
+        prefs.begin(NVS_NS, false);
+        prefs.putBool("ota_pnd", false);
+        prefs.putUChar("ota_boots", 0);
+        prefs.putUChar("ota_res", OTA_RES_CONFIRMED);
+        prefs.end();
+        otaConfirmArmed = false;
+        otaLastResult   = OTA_RES_CONFIRMED;
+        emitf("{\"type\":\"ok\",\"cmd\":\"ota_confirm\",\"fw\":\"%s\",\"partition\":\"%s\"}",
+              FW_VERSION, otaRunningLabel());
+        return;
+    }
+
+    if (sub == "ABORT") {
+        if (!otaActive) { emitLine("{\"type\":\"error\",\"msg\":\"no update running\"}"); return; }
+        otaAbort("abort", true);
+        return;
+    }
+
+    if (sub == "BEGIN") {
+        // Groesse und SHA-256 (64 Hex-Zeichen)
+        int sp2 = rest.indexOf(' ');
+        String sizeStr = sp2 > 0 ? rest.substring(0, sp2) : rest;
+        String shaStr  = sp2 > 0 ? rest.substring(sp2 + 1) : "";
+        shaStr.trim();
+        const long size = sizeStr.toInt();
+        bool shaOk = shaStr.length() == 64;
+        for (int i = 0; i < 32 && shaOk; i++) {
+            int hi = hexNibble(shaStr[2 * i]), lo = hexNibble(shaStr[2 * i + 1]);
+            if (hi < 0 || lo < 0) shaOk = false;
+            else otaShaWant[i] = (uint8_t)((hi << 4) | lo);
+        }
+        if (size <= 0 || !shaOk) {
+            emitLine("{\"type\":\"error\",\"msg\":\"usage: OTA BEGIN <size> <sha256>\"}");
+            return;
+        }
+        // Nicht mitten im Schiessbetrieb / in einem Test
+        const char *busy = nullptr;
+        if (otaConfirmArmed)                 busy = "confirm pending update first";
+        else if (calActive)                  busy = "calibration running";
+        else if (testMode || levelMode)      busy = "test mode active";
+        else if (paperMode != PAPER_IDLE || paperFeedQueued) busy = "paper feed busy";
+        if (busy) { emitf("{\"type\":\"error\",\"msg\":\"%s\"}", busy); return; }
+
+        if (otaActive) otaAbort("restart", false);   // neuer Anlauf des Hosts
+        const esp_partition_t *next = esp_ota_get_next_update_partition(nullptr);
+        if (!next || (uint32_t)size > next->size) {
+            emitf("{\"type\":\"error\",\"msg\":\"image too large\",\"max_size\":%lu}",
+                  (unsigned long)(next ? next->size : 0));
+            return;
+        }
+        if (!Update.begin((size_t)size, U_FLASH)) {
+            emitf("{\"type\":\"error\",\"msg\":\"ota begin failed: %s\"}", Update.errorString());
+            return;
+        }
+        mbedtls_sha256_init(&otaSha);
+        mbedtls_sha256_starts(&otaSha, 0);
+        otaActive     = true;
+        otaSrc        = cmdSrc;
+        otaSize       = (uint32_t)size;
+        otaWritten    = 0;
+        otaLastMs     = millis();
+        otaMarkPos    = 0;
+        otaVerCapture = false;
+        otaVerLen     = 0;
+        otaImgVer[0]  = '\0';
+        resetShotState();
+        emitf("{\"type\":\"ok\",\"cmd\":\"ota_begin\",\"size\":%lu,\"chunk_max\":%d,"
+              "\"partition\":\"%s\"}",
+              (unsigned long)otaSize, OTA_CHUNK_MAX, next->label);
+        return;
+    }
+
+    if (sub == "DATA") {
+        if (!otaActive) { otaReplyToSource("{\"type\":\"error\",\"msg\":\"no update running\"}"); return; }
+        if (cmdSrc != otaSrc) {
+            otaReplyToSource("{\"type\":\"error\",\"msg\":\"update running on other channel\"}");
+            return;
+        }
+        int sp2 = rest.indexOf(' ');
+        if (sp2 <= 0) { otaReplyToSource("{\"type\":\"error\",\"msg\":\"usage: OTA DATA <offset> <base64>\"}"); return; }
+        const uint32_t ofs = (uint32_t)rest.substring(0, sp2).toInt();
+        if (ofs != otaWritten) {
+            // z.B. wiederholter Block nach verlorener Quittung: Host setzt
+            // bei "expected" fort
+            char line[96];
+            snprintf(line, sizeof(line),
+                     "{\"type\":\"error\",\"msg\":\"ota offset\",\"expected\":%lu}",
+                     (unsigned long)otaWritten);
+            otaReplyToSource(line);
+            return;
+        }
+        static uint8_t chunk[OTA_CHUNK_MAX];
+        size_t clen = 0;
+        const char *b64 = rest.c_str() + sp2 + 1;
+        if (mbedtls_base64_decode(chunk, sizeof(chunk), &clen,
+                                  (const unsigned char *)b64, strlen(b64)) != 0
+            || clen == 0) {
+            otaReplyToSource("{\"type\":\"error\",\"msg\":\"ota data invalid\"}");
+            return;
+        }
+        if (otaWritten + clen > otaSize) {
+            otaAbort("size exceeded", true);
+            return;
+        }
+        mbedtls_sha256_update(&otaSha, chunk, clen);
+        otaScanMarker(chunk, clen);
+        if (Update.write(chunk, clen) != clen) {
+            char reason[80];
+            snprintf(reason, sizeof(reason), "write failed: %s", Update.errorString());
+            otaAbort(reason, true);
+            return;
+        }
+        otaWritten += clen;
+        otaLastMs   = millis();
+        char line[64];
+        snprintf(line, sizeof(line), "{\"type\":\"ota\",\"ack\":%lu}", (unsigned long)otaWritten);
+        otaReplyToSource(line);
+        return;
+    }
+
+    if (sub == "END") {
+        if (!otaActive) { emitLine("{\"type\":\"error\",\"msg\":\"no update running\"}"); return; }
+        if (otaWritten != otaSize) { otaAbort("incomplete", true); return; }
+        uint8_t sha[32];
+        mbedtls_sha256_finish(&otaSha, sha);
+        if (memcmp(sha, otaShaWant, sizeof(sha)) != 0) { otaAbort("sha256 mismatch", true); return; }
+        if (otaImgVer[0] == '\0') { otaAbort("not a schiessstand firmware", true); return; }
+        if (!Update.end()) {
+            char reason[80];
+            snprintf(reason, sizeof(reason), "end failed: %s", Update.errorString());
+            otaAbort(reason, true);
+            return;
+        }
+        mbedtls_sha256_free(&otaSha);
+        otaActive = false;
+        // Update.end() hat bereits auf die neue Partition umgeschaltet -
+        // Ruecksprungziel merken (otaBootCheck()/otaRollback())
+        prefs.begin(NVS_NS, false);
+        prefs.putString("ota_prev", otaRunningLabel());
+        prefs.putBool("ota_pnd", true);
+        prefs.putUChar("ota_boots", 0);
+        prefs.putUChar("ota_res", OTA_RES_NONE);
+        prefs.end();
+        emitf("{\"type\":\"ok\",\"cmd\":\"ota_end\",\"fw_old\":\"%s\",\"fw_new\":\"%s\","
+              "\"reboot\":true,\"confirm_timeout_s\":%lu}",
+              FW_VERSION, otaImgVer, (unsigned long)(OTA_CONFIRM_TIMEOUT_MS / 1000UL));
+        Serial.flush();
+        linkSerial.flush();
+        if (tcp.connected()) tcp.flush();
+        delay(300);
+        ESP.restart();
+        return;
+    }
+
+    emitLine("{\"type\":\"error\",\"msg\":\"unknown ota command\"}");
+}
+
+// Aus loop(): Abbruch bei ausbleibenden Daten, Ruecksprung ohne OTA CONFIRM
+static void serviceOta()
+{
+    if (otaActive && millis() - otaLastMs >= OTA_IDLE_TIMEOUT_MS) {
+        otaAbort("timeout", true);
+    }
+    if (otaConfirmArmed && (int32_t)(millis() - otaConfirmDeadlineMs) >= 0) {
+        Serial.println("# OTA: kein OTA CONFIRM - Ruecksprung");
+        otaRollback(OTA_RES_RB_TIMEOUT);
+    }
+}
+
 static void handleCommand(const String &rawCmd, bool viaTcp)
 {
     String raw = rawCmd;
@@ -6107,7 +6749,11 @@ static void handleCommand(const String &rawCmd, bool viaTcp)
     // Aufrufer nicht einmal eine mit "corr" versehene Fehlerantwort
     // provozieren kann.
     if (!verifyIncomingIfTcp(raw, viaTcp)) {
-        emitLine("{\"type\":\"error\",\"msg\":\"auth\"}\n");
+        // Vom Adapter-UART nur dorthin zurueck (Stoerzeichen auf der Leitung
+        // sollen nicht als Fehler beim Host ueber TCP landen)
+        static const char authErr[] = "{\"type\":\"error\",\"msg\":\"auth\"}";
+        if (cmdFromLink) linkWriteLine(authErr, sizeof(authErr) - 1, nullptr);
+        else             emitLine(authErr);
         return;
     }
 
@@ -6135,6 +6781,15 @@ static void handleCommand(const String &rawCmd, bool viaTcp)
     // Nur fuer Schluesselwort-Vergleich eine Gross-Kopie anlegen
     String upper = raw;
     upper.toUpperCase();
+
+    // Firmware-Update (Rev 4.24.0): nur ueber USB oder einen signierten Weg
+    cmdSrc = cmdFromLink ? CMD_SRC_LINK : (viaTcp ? CMD_SRC_TCP : CMD_SRC_USB);
+    if (upper == "OTA" || upper.startsWith("OTA ")) {
+        const bool authed = cmdSrc == CMD_SRC_USB
+            || (authPskLen > 0 && (cmdSrc == CMD_SRC_TCP || cfg.linkAuth));
+        handleOtaCommand(raw, authed);
+        return;
+    }
 
     if (upper.startsWith("SET ")) {
         handleSet(raw);                       // Original wg. case-sensitiver Werte
@@ -6181,6 +6836,14 @@ static void handleCommand(const String &rawCmd, bool viaTcp)
         } else {
             emitLine("{\"type\":\"error\",\"msg\":\"unknown net command\"}\n");
         }
+        return;
+    }
+    // Quittung fuer das Lebenszeichen auf dem Adapter-UART (Rev 4.23.0, siehe
+    // serviceLinkAlive()): "ALIVE" oder "ALIVE <n>". Bewusst ohne Antwort.
+    if (upper == "ALIVE" || upper.startsWith("ALIVE ")) {
+        linkAlivePending = false;
+        linkAliveMisses  = 0;
+        linkHostOk       = true;
         return;
     }
     if (upper == "SHOW")    { sendShowConfig(); return; }
@@ -6341,7 +7004,7 @@ static void handleCommand(const String &rawCmd, bool viaTcp)
 // OFS0=...,...,SOUNDSPEED=... #<id>, siehe protokoll-referenz.md Abschnitt
 // 5.3) schon vorher kaum, und braucht jetzt zusaetzlich Platz fuer das
 // AUTH_TAG_HEX_LEN+1 Zeichen lange Signatur-Praefix auf dem TCP-Kanal.
-#define AUTH_CMD_BUF_LEN  220
+#define AUTH_CMD_BUF_LEN  1100   // Rev 4.24.0: OTA DATA (1024 Zeichen Base64 + Praefix)
 
 static void pollCommands(Stream &s, String &buf, bool echo, bool viaTcp)
 {
@@ -6500,6 +7163,12 @@ static void serviceNetWatchdog()
     prefs.putString("gateway", pgw);
     prefs.putString("subnet", psubnet);
     prefs.putString("dns", pdns);
+    // Rev 4.23.0: Ausgabeweg/Adapter-Baudrate gehoeren mit zum Ruecksprung
+    // (z.B. SET TRANSPORTMODE=SERIAL ohne angeschlossenen Adapter)
+    if (prefs.isKey("transport_prv"))
+        prefs.putUChar("transport", prefs.getUChar("transport_prv", TRANSPORT_WLAN));
+    if (prefs.isKey("lbaud_prv"))
+        prefs.putUInt("link_baud", prefs.getUInt("lbaud_prv", LINK_BAUD_DEFAULT));
     prefs.putBool("net_pnd", false);
     prefs.end();
     delay(100);
@@ -6522,6 +7191,15 @@ static void serviceLight()
     // Wechsel wie gewohnt.
     if (lightOverride != LIGHT_AUTO) {
         digitalWrite(LIGHT_PIN, lightOverride == LIGHT_FORCE_ON ? HIGH : LOW);
+        return;
+    }
+
+    // TRANSPORTMODE=SERIAL (Rev 4.23.0): nach dem Boot LINK_BOOT_LIGHT_MS an,
+    // danach an, solange der Host die "alive"-Telegramme quittiert (siehe
+    // serviceLinkAlive()). lightPhaseMs = Boot-Zeitpunkt (setup()).
+    if (transportActive == TRANSPORT_SERIAL) {
+        const bool on = (millis() - lightPhaseMs < LINK_BOOT_LIGHT_MS) || linkHostOk;
+        digitalWrite(LIGHT_PIN, on ? HIGH : LOW);
         return;
     }
 
@@ -6575,6 +7253,34 @@ static void serviceLight()
     }
 }
 
+// Lebenszeichen auf dem Adapter-UART (Rev 4.23.0, TRANSPORTMODE HYBRID/
+// SERIAL): alle LINK_ALIVE_PERIOD_MS ein {"type":"alive","n":<Nr>,...}, das
+// der Host mit "ALIVE <Nr>" quittiert (siehe handleCommand()). Bleibt die
+// Quittung LINK_ALIVE_MAX_MISS-mal in Folge aus, gilt der Host als weg
+// (linkHostOk=false, bei SERIAL geht das Licht aus). Das erste "alive" kommt
+// LINK_BOOT_LIGHT_MS nach dem Boot. Nur auf den Adapter, nicht auf TCP/USB.
+static void serviceLinkAlive()
+{
+    if (transportActive == TRANSPORT_WLAN) return;
+    const uint32_t now = millis();
+    if ((int32_t)(now - linkNextAliveMs) < 0) return;
+    linkNextAliveMs = now + LINK_ALIVE_PERIOD_MS;
+
+    if (linkAlivePending) {
+        if (linkAliveMisses < 255) linkAliveMisses++;
+        if (linkAliveMisses >= LINK_ALIVE_MAX_MISS) linkHostOk = false;
+    }
+    linkAliveSeq++;
+    linkAlivePending = true;
+    char line[128];
+    const int n = snprintf(line, sizeof(line),
+                           "{\"type\":\"alive\",\"n\":%lu,\"lane\":%u,\"uptime_s\":%lu,"
+                           "\"host_ok\":%d}",
+                           (unsigned long)linkAliveSeq, cfg.lane,
+                           (unsigned long)(now / 1000UL), linkHostOk ? 1 : 0);
+    linkWriteLine(line, (size_t)n, nullptr);
+}
+
 // ---------------------------------------------------------------------------
 // Setup / Loop
 // ---------------------------------------------------------------------------
@@ -6588,7 +7294,10 @@ void setup()
     digitalWrite(LIGHT_PIN, HIGH);
     lightPhaseMs = millis();
 
+    Serial.setRxBufferSize(2048);   // Rev 4.24.0: OTA DATA auch ueber USB
     Serial.begin(SERIAL_BAUD);
+    Serial.printf("\n# %s\n", FW_ID_MARKER);   // Kennung, siehe OTA_ID_PREFIX
+    otaBootCheck();                // Boot nach OTA-Update? (ggf. Ruecksprung)
     initDeviceMac();
     loadConfig();
     applyMicGeometryCfg();
@@ -6665,8 +7374,26 @@ void setup()
     pinMode(PAPER_SW_FWD_PIN, INPUT_PULLUP);
     pinMode(PAPER_SW_REV_PIN, INPUT_PULLUP);
 
-    wifiEnabled = cfg.ssid.length() > 0;
-    if (wifiEnabled) {
+    // Adapter-UART (Rev 4.23.0): immer aktiv - Befehle werden in jedem
+    // TRANSPORTMODE angenommen (z.B. SET TRANSPORTMODE), Telegramme gehen
+    // nur bei HYBRID/SERIAL raus (siehe linkOutputOn()). Pull-up am RX, damit
+    // ein offener Eingang ohne Adapter keine Zeichen erzeugt.
+    transportActive = cfg.transportMode;
+    linkSerial.setTxBufferSize(LINK_TX_BUF);
+    linkSerial.setRxBufferSize(LINK_RX_BUF);
+    linkSerial.begin(cfg.linkBaud, SERIAL_8N1, LINK_RX_PIN, LINK_TX_PIN);
+    gpio_pullup_en((gpio_num_t)LINK_RX_PIN);
+    linkNextAliveMs = millis() + LINK_BOOT_LIGHT_MS;
+    Serial.printf("# Adapter-UART: TX GPIO%d, RX GPIO%d, %lu Baud, TRANSPORTMODE=%s\n",
+                  LINK_TX_PIN, LINK_RX_PIN, (unsigned long)cfg.linkBaud,
+                  transportActive == TRANSPORT_SERIAL ? "SERIAL"
+                      : (transportActive == TRANSPORT_HYBRID ? "HYBRID" : "WLAN"));
+
+    // TRANSPORTMODE=SERIAL: WLAN bleibt komplett aus (Rev 4.23.0)
+    wifiEnabled = cfg.ssid.length() > 0 && transportActive != TRANSPORT_SERIAL;
+    if (transportActive == TRANSPORT_SERIAL) {
+        Serial.println("# WLAN aus (TRANSPORTMODE=SERIAL)");
+    } else if (wifiEnabled) {
         WiFi.mode(WIFI_STA);
         WiFi.setAutoReconnect(true);
         WiFi.setSleep(false);
@@ -6831,6 +7558,16 @@ void loop()
 
     // Frontplatte (Rev 4.19.0) VOR der Fenster-Auswertung: hat Vorrang vor
     // einem gleichzeitig offenen Mic-Sammelfenster, siehe processFrontHit().
+    // Waehrend eines Firmware-Updates (Rev 4.24.0) keine Schussauswertung:
+    // Flash-Schreibzugriffe verzoegern den loop(), Ergebnisse waeren
+    // unzuverlaessig - ausgeloeste Ereignisse werden verworfen.
+    if (otaActive) {
+        if (frontPending || shotInProgress || piezoPending) {
+            resetShotState();
+            frontPending = false;
+            syntheticShotPending = false;
+        }
+    } else
     if (frontPending) processFrontHit();
 
     if (cfg.useBuffer) {
@@ -6868,11 +7605,18 @@ void loop()
 
     maintainNetwork();
     serviceNetWatchdog();
+    serviceOta();
+    serviceLinkAlive();
     serviceLight();
 
-    static String serialBuf, tcpBuf;
+    static String serialBuf, tcpBuf, linkBuf;
     pollCommands(Serial, serialBuf, true, false);   // Serial: kein Auth (physischer Zugriff)
     if (tcp.connected()) {
         pollCommands(tcp, tcpBuf, false, true);     // TCP: Auth, falls PSK konfiguriert
     }
+    // Adapter-UART (Rev 4.23.0): wie TCP (Auth, kein Echo); Antworten gehen
+    // dabei immer auch auf den Adapter, siehe linkOutputOn()
+    cmdFromLink = true;
+    pollCommands(linkSerial, linkBuf, false, cfg.linkAuth);   // LINKAUTH=0: ohne Pruefung
+    cmdFromLink = false;
 }

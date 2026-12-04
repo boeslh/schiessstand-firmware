@@ -7,7 +7,7 @@ kann. Beschreibt den **Ist-Zustand**, keine geplanten Erweiterungen (dafür sieh
 `docs/remote-interaktion-konzept.md` im selben Repo).
 
 - Firmware-Datei: `src/schiessstand_firmware.ino`
-- Firmware-Version zum Zeitpunkt dieser Doku: **4.22.0**
+- Firmware-Version zum Zeitpunkt dieser Doku: **4.24.0**
 - Bei Abweichungen zwischen diesem Dokument und dem Quellcode gilt der
   Quellcode als maßgeblich.
 - Rev 4.9.0 hat die erste Umsetzungsstufe aus
@@ -122,6 +122,21 @@ kann. Beschreibt den **Ist-Zustand**, keine geplanten Erweiterungen (dafür sieh
   danach ausgeführt (`"state":"queued"`) statt mit `"paper feed busy"`
   abgelehnt zu werden. Die ok-Antwort trägt das neue Feld `state`.
   `TESTSHOOTPAPER` bleibt unverändert.
+
+- Rev 4.23.0: **Serial-to-Ethernet-Adapter als zweiter Ausgabeweg**
+  (Adapter-UART, siehe 2.1). Neu `SET TRANSPORTMODE=WLAN|HYBRID|SERIAL`
+  (Default `WLAN` = Verhalten wie bisher) und `SET LINKBAUD`, beide wirken
+  nach `REBOOT` und gehören zum Netzwerk-Sicherheitsnetz (7.6, `NET
+  CONFIRM`). `SET LINKAUTH=0` schaltet die Signatur auf dem Adapter ab. Neues Telegramm `alive` (4.9) mit Quittung `ALIVE <n>` (5.4).
+  Während `CAL START` kommt zu jedem Kalibrierschuss **immer** ein
+  `raw`-Telegramm, auch bei `RAWLOG=0`. `status` trägt `transport`,
+  `confignet` zusätzlich `transport_active`, `link_baud` und `link_host_ok`.
+
+- Rev 4.24.0: **Firmware-Update über die Befehlsverbindung** (`OTA`-Befehle,
+  siehe 5.8). Funktioniert über TCP, Adapter-UART und USB, mit SHA-256-
+  Prüfung, Kennung im Image und automatischem Rücksprung ohne `OTA CONFIRM`.
+  Host-Werkzeug `tools/ota_update.py`. Befehlszeilen dürfen jetzt bis 1100
+  Zeichen lang sein (vorher 220).
 ---
 
 ## 1. Systemüberblick
@@ -192,6 +207,43 @@ kann. Beschreibt den **Ist-Zustand**, keine geplanten Erweiterungen (dafür sieh
   `SHOW #<id>`, die dadurch beim Stand-PC in den Timeout lief. Seit Rev
   4.12.0 wird `corr` an jede Zeile bis ca. 1000 Byte angehängt, also an
   alle Telegramme dieser Firmware.
+
+### 2.1 Adapter-UART für Serial-to-Ethernet (seit Rev 4.23.0)
+
+Für Stände ohne nutzbares WLAN kann ein Serial-to-Ethernet-Adapter an einen
+eigenen UART angeschlossen werden. Die USB-Konsole (GPIO1/3) bleibt davon
+getrennt.
+
+| | |
+|---|---|
+| Pins | UART2: ESP32-TX **GPIO33** → RX des Adapters, ESP32-RX **GPIO32** ← TX des Adapters, GND verbinden (`board_layout.h`, `LINK_TX_PIN`/`LINK_RX_PIN`). 3,3-V-Pegel |
+| Format | 8N1, Baudrate `SET LINKBAUD` (Default 115200) |
+| Ausgang | **nur JSON-Telegramme**, eine Zeile je Telegramm, Zeilenende `\n`. Bei gesetztem PSK mit Signatur-Präfix `<16 Hex> ` wie bei TCP, außer bei `SET LINKAUTH=0`. Keine `#`-Konsolenzeilen, kein Text aus `TESTMODE`/`LEVELMODE`, keine Boot-Meldungen |
+| Eingang | Befehle wie über TCP, mit derselben Signaturprüfung (abschaltbar mit `SET LINKAUTH=0`); kein Echo. Eine Zeile mit falscher Signatur wird nur auf dem Adapter mit `{"type":"error","msg":"auth"}` beantwortet |
+| Puffer | kein Offline-Puffer (der UART kennt keinen Verbindungszustand) - Lücken erkennt der Host an `seq` |
+
+Welche Telegramme über welchen Weg gehen, legt `SET TRANSPORTMODE` fest
+(wirkt nach `REBOOT`):
+
+| `TRANSPORTMODE` | TCP über WLAN | Adapter-UART | WLAN |
+|---|---|---|---|
+| `WLAN` (Default) | alle Telegramme | nur Antworten auf Befehle, die über den Adapter kamen | an (falls `SSID` gesetzt) |
+| `HYBRID` | alle Telegramme | alle Telegramme + `alive` | an (falls `SSID` gesetzt) |
+| `SERIAL` | – | alle Telegramme + `alive` | **aus** |
+
+Bei `HYBRID` bekommt ein Host, der beide Wege nutzt, jedes Telegramm zweimal
+und muss über `seq` aussortieren. Die USB-Konsole gibt in jedem Modus alles
+aus (wie bisher).
+
+**Lebenszeichen (`HYBRID`/`SERIAL`):** Alle 30 s sendet der ESP32 auf dem
+Adapter `{"type":"alive","n":<Nr>,...}` (4.9), das erste 3 s nach dem
+Boot. Der Host quittiert mit `ALIVE <Nr>` (5.4). Bleibt die Quittung zweimal
+in Folge aus, gilt der Host als getrennt (`link_host_ok:0` in `confignet`).
+
+**Licht bei `SERIAL`:** nach dem Boot 3 s an, danach aus. Mit der ersten
+Quittung an, nach zwei fehlenden Quittungen wieder aus. `ACTION LIGHT=ON|OFF`
+übersteuert das wie bisher. Bei `WLAN`/`HYBRID` folgt das Licht unverändert
+der TCP-Verbindung.
 
 ## 3. Verbindungslebenszyklus
 
@@ -302,6 +354,7 @@ Bei aktivem MCPWM-Capture (siehe `capture`):
 | `mics` | int | Anzahl Luft-Mikrofonkanäle (Hardware-Konstante, aktuell immer 6) |
 | `buffered` | uint | Anzahl aktuell im Reconnect-Ringpuffer wartender `shot`/`reject`-Zeilen (siehe 3.7) |
 | `test_mode` | 0/1 | ob `SET TESTMODE=1` aktiv ist |
+| `transport` | `"wlan"`/`"hybrid"`/`"serial"` | **seit Rev 4.23.0**: aktiver Ausgabeweg (`SET TRANSPORTMODE`, siehe 2.1) |
 | `capture` | `"isr"`\|`"mcpwm"` | **seit Rev 4.13.0**: **tatsächlich aktive** Zeitstempel-Erfassung der Luft-Mics. Kann trotz `SET CAPTURE=MCPWM` `"isr"` sein, wenn die MCPWM-Initialisierung beim Boot fehlschlug (Grund steht in der seriellen Boot-Ausgabe) |
 | `cap_sync_ns` | int | nur bei `capture:"mcpwm"`: Boot-Prüfung des Gruppen-Syncs (Soft-Catch Gruppe 1 gegen Anker aus Gruppe 0). Der Wert ist die Differenz zweier Callback-Latenzen, normal also nahe 0 (Betrag typ. < 2000). Bei mehr als ±20000 wäre der Boot auf ISR zurückgefallen |
 | `cap_check_ns` | int | nur bei `capture:"mcpwm"`: letzte Gegenprüfung der Zeitbasis (alle 10 s in Ruhephasen). Ebenfalls Differenz zweier Callback-Latenzen, normal nahe 0 (Betrag typ. < 2000) und ohne Trend über die Betriebszeit |
@@ -377,7 +430,8 @@ Gesendet nur auf `SHOWNET`-Befehl (nicht automatisch bei Connect).
 {"type":"confignet","mac":"AA:BB:CC:DD:EE:FF","ssid":"MeinWLAN","pass":"****",
  "host":"192.168.1.10","port":9000,"static_ip":0,"ip":"","gateway":"",
  "subnet":"255.255.255.0","dns":"","wifi_ip":"192.168.1.42",
- "tcp_connected":true,"net_pending":false}
+ "tcp_connected":true,"transport":"wlan","transport_active":"wlan",
+ "link_baud":115200,"link_auth":1,"link_host_ok":0,"net_pending":false}
 ```
 
 | Feld | Bedeutung |
@@ -385,7 +439,12 @@ Gesendet nur auf `SHOWNET`-Befehl (nicht automatisch bei Connect).
 | `mac` | wie bei `status` (4.2) |
 | `pass` | **immer maskiert** als `"****"` falls gesetzt, sonst `""` - das tatsächliche Passwort wird nie ausgegeben |
 | `wifi_ip` | aktuelle WLAN-IP oder `"none"` falls nicht verbunden - **live**, keine Konfiguration |
-| `tcp_connected` | `true`/`false` - naturgemäß beim Empfänger dieser Nachricht immer `true` (er empfängt sie ja gerade über diese Verbindung) |
+| `tcp_connected` | `true`/`false` - beim Empfang über TCP naturgemäß immer `true` (er empfängt sie ja gerade über diese Verbindung) |
+| `transport` | **seit Rev 4.23.0**: gespeicherter `SET TRANSPORTMODE` (wirkt ab dem nächsten Boot) |
+| `transport_active` | **seit Rev 4.23.0**: tatsächlich aktiver Ausgabeweg (seit dem letzten Boot) |
+| `link_baud` | **seit Rev 4.23.0**: gespeicherte Baudrate des Adapter-UART (`SET LINKBAUD`) |
+| `link_auth` | **seit Rev 4.23.0**: 1 = Signatur auf dem Adapter-UART aktiv (`SET LINKAUTH`) |
+| `link_host_ok` | **seit Rev 4.23.0**: 1, wenn der Host das letzte `alive` quittiert hat und nicht zwei Quittungen in Folge fehlen (2.1) |
 | `net_pending` | **seit Rev 4.9.0**: `true`, solange eine per `SET SSID/PASS/HOST/PORT/STATIC/IP/GW/SUBNET/DNS` geänderte Netzwerkkonfiguration noch nicht per `NET CONFIRM` bestätigt wurde (siehe 5.6/7.6) |
 | `net_confirm_deadline_s` | nur vorhanden, wenn zusätzlich `net_pending:true` **und** das Gerät bereits mit den neuen Werten gebootet hat (Rücksprung-Watchdog aktiv): verbleibende Sekunden bis zum automatischen Rücksprung auf die zuletzt bestätigte Konfiguration |
 | übrige Felder | 1:1 die per `SET SSID/PASS/HOST/PORT/STATIC/IP/GW/SUBNET/DNS` konfigurierten Werte |
@@ -656,6 +715,23 @@ Antwort auf `PING`.
 {"type":"pong"}
 ```
 
+### 4.9 `alive` — Lebenszeichen auf dem Adapter-UART (seit Rev 4.23.0)
+
+Nur auf dem Adapter-UART und nur bei `TRANSPORTMODE=HYBRID|SERIAL` (nicht
+über TCP, nicht auf der USB-Konsole): alle 30 s, das erste 3 s nach dem Boot.
+Der Host quittiert mit `ALIVE <n>` (5.4).
+
+```json
+{"type":"alive","n":12,"lane":1,"uptime_s":363,"host_ok":1}
+```
+
+| Feld | Bedeutung |
+|---|---|
+| `n` | fortlaufende Nummer seit dem Boot (ab 1) |
+| `lane` | Bahnnummer (`SET LANE`) |
+| `uptime_s` | Sekunden seit dem Boot |
+| `host_ok` | 1, solange die Quittungen ankommen (siehe 2.1) |
+
 ## 5. Befehle Stand-PC → ESP32 (Referenz)
 
 Alle Befehle sind einzeilige Texte (siehe Framing, Abschnitt 2). Antworten
@@ -684,6 +760,9 @@ Werte case-sensitiv.
 | `PASS` | Text | `""` | ✅ | WLAN-Passwort |
 | `HOST` | IP/Hostname | `192.168.1.10` | ✅ | Ziel-Host (Stand-PC) |
 | `PORT` | 1-65535 | 9000 | ✅ | TCP-Port des Stand-PC |
+| `TRANSPORTMODE` | `WLAN`\|`HYBRID`\|`SERIAL` | `WLAN` | ✅ | **seit Rev 4.23.0**: Ausgabeweg der Telegramme, siehe 2.1. Wirkt nach `REBOOT`. Antwort `{"type":"ok","set":"transportmode","value":"SERIAL","reboot_required":true}`, bei `HYBRID`/`SERIAL` ohne PSK zusätzlich `warn` |
+| `LINKBAUD` | 9600-921600 | 115200 | ✅ | **seit Rev 4.23.0**: Baudrate des Adapter-UART, wirkt nach `REBOOT` |
+| `LINKAUTH` | 0/1 | 1 | – | **seit Rev 4.23.0**: Signatur auf dem Adapter-UART. `0` = Telegramme ohne Signatur-Präfix, Befehle ohne Prüfung (jeder mit Zugang zum Adapter im LAN kann dann Befehle senden). Wirkt sofort; die `ok`-Antwort geht noch mit der bisherigen Einstellung raus. Bei aktivem `HYBRID`/`SERIAL` und `0` mit `warn`. TCP und USB-Konsole sind davon nicht betroffen |
 | `LANE` | 1-999 | 1 | – | Bahnnummer |
 | `DEBOUNCE` | 10-5000 (ms) | 100 | – | Sperrzeit nach einer Auslösung |
 | `SENDREJECT` | 0/1 | 0 | – | 0 = `reject` nur über Serial, ohne `seq`, zählt nicht in `seq`/`shots`; 1 = `reject` auch per TCP, mit gemeinsamer `seq` (Verhalten bis Rev 4.11.4), siehe 4.5 |
@@ -726,7 +805,7 @@ Werte case-sensitiv.
 | `ZBAND` | 0–100000 | 45000 | 0.001 mm | **seit Rev 4.17.0**: halbe Breite des Schussbands (Grenze Zone B/C bei \|x\| = `ZBAND`) |
 | `ZBLEND` | 0–10000 | 2250 | 0.001 mm | **seit Rev 4.17.0**: lineare Überblendung ± um jede Zonengrenze (ein Diabolo am Rand trifft beide Bereiche) |
 | `ZCAL` | `<A\|B\|C>,<dist0>,…,<dist5>,<offx>,<offy>` bzw. `<A\|B\|C>,OFF` | OFF | 0.001 mm | **seit Rev 4.17.0**: Satz einer Zone, atomar (alle 8 Werte geprüft, dann geschrieben). Seit Rev 4.20.0 ohne Schallgeschwindigkeit: `dist` ±10000 wie `DIST<i>`, `offx/offy` ±50000. `OFF` = Zone nutzt die Basiswerte. Antwort `{"type":"ok","set":"zcal","zone":"A","valid":1}` |
-| `RAWLOG` | 0/1 | 0 | – | **seit Rev 4.16.0**: 1 = zu jedem gültigen Schuss ein `raw`-Telegramm mit allen unkorrigierten Flanken und Parametern (siehe 4.5c). Wirkt sofort |
+| `RAWLOG` | 0/1 | 0 | – | **seit Rev 4.16.0**: 1 = zu jedem gültigen Schuss ein `raw`-Telegramm mit allen unkorrigierten Flanken und Parametern (siehe 4.5c). Wirkt sofort. Seit Rev 4.23.0 kommt `raw` während `CAL START` unabhängig von diesem Wert immer |
 | `DHT` | 0/1 | 0 | – | **seit Rev 4.15.0**: 1 = Schallgeschwindigkeit aus der Temperatur des DHT22 (siehe 7.2; seit Rev 4.20.0 ohne Luftfeuchte), Messung alle 30 s in Ruhephasen, erste Messung ca. 2,5 s nach dem Einschalten. 0 = Ersatztemperatur `TEMP`. Wirkt sofort |
 | `PAPERFEED` | 10.0-100.0 (mm) | 50.0 | – | Vorschubstrecke je Auslösung |
 | `PAPERSPEED` | 0.5-30.0 (mm/s) | 5.0 | – | Geschwindigkeit 1. Hälfte, danach Abbremsrampe |
@@ -779,6 +858,7 @@ Ablauf im Detail siehe Abschnitt 7.4.
 | `REBOOT` | sofortiger Neustart (100 ms Verzögerung nach der Bestätigung) | `{"type":"ok","cmd":"reboot"}`, danach Verbindungsabbruch |
 | `FACTORY` | **löscht den kompletten NVS-Namespace** (alle `SET`-Werte inkl. WLAN-Zugangsdaten!) - erfordert danach `REBOOT` | `{"type":"ok","cmd":"factory","reboot_required":true}` |
 | `RESET` | setzt `shots`-Zähler und `seq`-Zähler auf 0 zurück, keine Konfigurationsänderung | `{"type":"ok","cmd":"reset"}` |
+| `ALIVE [<n>]` | **seit Rev 4.23.0**: Quittung für das Lebenszeichen `alive` (4.9, 2.1). `<n>` = Nummer aus dem `alive`, optional. Steuert bei `TRANSPORTMODE=SERIAL` das Licht | keine |
 | `TESTSHOOTPAPER` | löst genau einen Papiervorschub aus (wie nach einer echten Auslösung), **ohne** `shot`-Telegramm/Zählererhöhung - zum Testen der Mechanik. Fehler, falls bereits ein Vorschub läuft. | `{"type":"ok","cmd":"testshootpaper"}` oder `{"type":"error","msg":"paper feed busy"}` |
 
 ⚠️ **`FACTORY` ist unauthentifiziert erreichbar** - jeder mit TCP-Zugriff auf
@@ -854,6 +934,51 @@ danach filtern, um Testschüsse nicht versehentlich in eine echte Wertung zu
 | `{"type":"error","msg":"testshoot not allowed during active calibration"}` | `CAL START` läuft gerade - ein synthetischer Schuss würde die Kalibrierung mit unrealistisch perfekten Werten verfälschen |
 | `{"type":"error","msg":"testshoot: no mic enabled (SET MICEN0..MICEN5)"}` | alle Mikrofonkanäle per `SET MICEN<i>=0` deaktiviert |
 
+### 5.8 `OTA` — Firmware-Update (seit Rev 4.24.0)
+
+Die neue Firmware (`.pio/build/esp32dev/firmware.bin`) wird blockweise über
+dieselbe Verbindung übertragen wie alle anderen Befehle (TCP, Adapter-UART
+oder USB) und in die freie App-Partition geschrieben. Die laufende Firmware
+bleibt bis zum erfolgreichen Abschluss unberührt; ein abgebrochenes Update hat
+keine Folgen. Referenz-Implementierung für den Host: `tools/ota_update.py`.
+
+| Befehl | Wirkung / Antwort |
+|---|---|
+| `OTA STATUS` | `{"type":"ota","state":"idle"\|"receiving"\|"confirm_pending","fw":"4.24.0","partition":"app0","max_size":1310720,"last":"none"}` - bei `receiving` zusätzlich `written`/`size`, bei `confirm_pending` `confirm_deadline_s`. `last` = Ergebnis des letzten Updates: `none`, `confirmed`, `rollback_timeout`, `rollback_boots`, `rollback_bootloader` |
+| `OTA BEGIN <größe> <sha256>` | startet ein Update. `<sha256>` = 64 Hex-Zeichen über das ganze Image. Antwort `{"type":"ok","cmd":"ota_begin","size":..,"chunk_max":768,"partition":"app1"}`. Abgelehnt (`error`) bei laufender Kalibrierung, `TESTMODE`/`LEVELMODE`, laufendem Papiervorschub, noch unbestätigtem vorherigem Update oder zu großem Image (`max_size`). Ein erneutes `BEGIN` während eines laufenden Updates startet neu |
+| `OTA DATA <offset> <base64>` | ein Block, höchstens 768 Byte (1024 Zeichen Base64). `<offset>` muss genau der bisher geschriebenen Menge entsprechen. Quittung `{"type":"ota","ack":<neuer offset>}`, sonst `{"type":"error","msg":"ota offset","expected":<n>}` (Host setzt bei `expected` fort). Quittungen und Fehler gehen **nur an den sendenden Kanal**; `DATA` von einem anderen Kanal als `BEGIN` wird abgelehnt |
+| `OTA END` | prüft Vollständigkeit, SHA-256 und die Kennung im Image, schaltet auf die neue Partition um. Antwort `{"type":"ok","cmd":"ota_end","fw_old":"4.24.0","fw_new":"4.25.0","reboot":true,"confirm_timeout_s":180}`, danach Neustart |
+| `OTA CONFIRM` | bestätigt die neue Firmware nach dem Neustart: `{"type":"ok","cmd":"ota_confirm","fw":..,"partition":..}`. Ohne anstehendes Update `{"type":"error","msg":"no pending update"}` |
+| `OTA ABORT` | bricht ein laufendes Update ab |
+
+Abbruch: kommt 30 s lang kein `OTA DATA`, oder schlägt eine Prüfung fehl, sendet
+der ESP32 `{"type":"ota","state":"aborted","reason":"..","written":<n>}` an alle
+Kanäle (`reason` z.B. `timeout`, `sha256 mismatch`, `not a schiessstand
+firmware`, `incomplete`, `abort`).
+
+**Rücksprung:** Nach dem Neustart wartet die neue Firmware 3 Minuten auf `OTA
+CONFIRM`. Kommt es nicht, oder startet die neue Firmware dreimal ohne
+Bestätigung neu (Absturz), wird wieder die vorherige Firmware gestartet;
+`OTA STATUS` meldet das danach unter `last`. Der Host sollte erst bestätigen,
+wenn er die neue Firmware erreicht und `fw` geprüft hat.
+
+**Absicherung:** Außer `OTA STATUS` werden die Befehle nur über USB oder
+signiert angenommen - über TCP ohne PSK und über den Adapter mit `LINKAUTH=0`
+kommt `{"type":"error","msg":"ota requires auth"}`.
+
+**Kennung:** Jedes Image ab Rev 4.24.0 enthält `~FWID:schiessstand:<version>;`.
+Images ohne Kennung (fremde Projekte, `bootloader.bin`, aber auch Firmware vor
+4.24.0) werden bei `OTA END` abgelehnt. Ein Rückschritt auf eine Version vor
+4.24.0 ist daher nur per USB möglich.
+
+**Während der Übertragung** wertet der ESP32 keine Schüsse aus (Auslösungen
+werden verworfen). Dauer bei 512-Byte-Blöcken: über WLAN typisch unter einer
+Minute, über den Adapter bei 115200 Baud ca. 2-3 Minuten, bei 921600 Baud
+deutlich schneller. Über den Adapter immer nur einen Block ohne Quittung
+senden (Empfangspuffer 2048 Byte).
+
+**Grenze:** Die App-Partition ist 1,25 MB groß (`max_size`).
+
 ## 6. Persistenz (NVS)
 
 - Namespace `"schiessstd"` (`Preferences`-Library, ESP32-NVS-Flash).
@@ -883,6 +1008,10 @@ danach filtern, um Testschüsse nicht versehentlich in eine echte Wertung zu
   `pass_prv`, `host_prv`, `port_prv`, `static_prv`, `ip_prv`, `gw_prv`,
   `subnet_prv`, `dns_prv`) - enthalten die zuletzt per `NET CONFIRM`
   bestätigte (oder beim allerersten Boot: die Werks-)Netzwerkkonfiguration.
+- **Seit Rev 4.24.0** (intern, Firmware-Update 5.8): `ota_pnd` (bool,
+  Update wartet auf `OTA CONFIRM`), `ota_prev` (Partition der vorherigen
+  Firmware), `ota_boots` (Neustarts ohne Bestätigung), `ota_res` (Ergebnis
+  des letzten Updates).
 
 ## 7. Fachliches Modell (Positionsmessung)
 
@@ -1186,7 +1315,11 @@ dauerhaft unerreichbar macht - nach Vorbild der "Bestätigen Sie die neue
 Einstellung innerhalb von X Sekunden"-Mechanik gängiger Router.
 
 **Betroffene Keys:** `SSID`, `PASS`, `HOST`, `PORT`, `STATIC`, `IP`, `GW`/
-`GATEWAY`, `SUBNET`, `DNS` (alle mit ✅ in der Tabelle in 5.2).
+`GATEWAY`, `SUBNET`, `DNS` (alle mit ✅ in der Tabelle in 5.2), seit Rev
+4.23.0 auch `TRANSPORTMODE` und `LINKBAUD` (NVS `transport_prv`/
+`lbaud_prv`). Nach einem Wechsel auf `SERIAL` muss `NET CONFIRM` also über
+den Adapter kommen - sonst schaltet das Gerät nach 3 Minuten auf den
+vorherigen Modus (und damit WLAN) zurück.
 
 **Ablauf:**
 

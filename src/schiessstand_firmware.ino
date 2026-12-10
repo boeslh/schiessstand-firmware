@@ -1,6 +1,18 @@
 /*
  * ============================================================================
  *  Elektronischer Schießstand – ESP32 Firmware
+ *  Rev 4.25.0 – Scheibenwechsler Luftpistole/Luftgewehr per Servo:
+ *              - Servo an SERVO_PIN (GPIO2, board_layout.h), LEDC-PWM 50 Hz,
+ *                500-2500 us fuer 0-180 Grad (steigender Winkel = gegen den
+ *                Uhrzeigersinn, LP = nach rechts = kleinerer Winkel)
+ *              - SET SERVOLP / SET SERVOLG (Default 30 / 150 Grad)
+ *              - ACTION DISCIPLINE=LP|LG faehrt die Stellung an und merkt sie
+ *                sich ueber den Neustart (NVS servo_pos); setzt dazu SET ZHOLE
+ *                passend (LG 15250, LP 29750). ACTION SERVO=<0-180> zum
+ *                Ermitteln der Winkel
+ *              - status: discipline/servo_deg, config: servo_lp_deg/servo_lg_deg
+ * ============================================================================
+ *
  *  Rev 4.24.0 – Firmware-Update ueber die Befehlsverbindung (OTA), auf TCP,
  *              Adapter-UART und USB gleich:
  *              - OTA BEGIN <groesse> <sha256> / OTA DATA <offset> <base64>
@@ -1240,7 +1252,7 @@
 // Konstanten & Werks-Defaults (greifen nur bei leerem NVS)
 // ---------------------------------------------------------------------------
 
-#define FW_VERSION   "4.24.0"
+#define FW_VERSION   "4.25.0"
 #define SERIAL_BAUD  115200
 #define NVS_NS       "schiessstd"     // NVS-Namespace
 
@@ -1596,6 +1608,9 @@ struct DeviceConfig {
                             // Default 1 (invertiert), da die unveraenderte
                             // DIR-Polaritaet (0) beim TMC2209 in Testmode-
                             // Messungen rueckwaerts statt vorwaerts lief.
+    uint8_t  servoLpDeg;   // Scheibenwechsler: Servo-Winkel fuer Luftpistole
+                            // (SET SERVOLP, 0-180, Default 30) - Rev 4.25.0
+    uint8_t  servoLgDeg;   // dto. Luftgewehr (SET SERVOLG, Default 150)
     float    paperJogSpeedMmS; // Geschwindigkeit fuer den manuellen Dauer-
                             // betrieb (Einfaedeln) in mm/s (SET
                             // PAPERJOGSPEED, PAPER_JOG_SPEED_MIN_MMPS-
@@ -1708,6 +1723,10 @@ static void loadConfig()
     cfg.paperTrigger  = prefs.getUChar("paper_trig", PAPER_TRIG_PIEZO);
     cfg.paperDirInvert = prefs.getBool("paper_dir", true);
     cfg.paperJogSpeedMmS = prefs.getFloat("paper_jog", 75.0f);
+    cfg.servoLpDeg = prefs.getUChar("servo_lp", 30);
+    cfg.servoLgDeg = prefs.getUChar("servo_lg", 150);
+    if (cfg.servoLpDeg > 180) cfg.servoLpDeg = 30;
+    if (cfg.servoLgDeg > 180) cfg.servoLgDeg = 150;
     cfg.staticIP   = prefs.getBool("static_ip", false);
     cfg.ip         = prefs.getString("ip", "");
     cfg.gateway    = prefs.getString("gateway", "");
@@ -2803,6 +2822,79 @@ static void emitReject(const char *fmt, ...)
 // Telegramme
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// Scheibenwechsler LP/LG per Servo (Rev 4.25.0)
+// ---------------------------------------------------------------------------
+// Servo an SERVO_PIN (board_layout.h), Signal per LEDC (Hardware-PWM, 50 Hz,
+// unabhaengig von der MCPWM-Erfassung der Mikrofone). Pulsbreite 500-2500 us
+// fuer 0-180 Grad; der Servo dreht mit steigendem Winkel gegen den
+// Uhrzeigersinn - die LP-Stellung (nach rechts gedreht) hat daher den
+// kleineren Winkel (Default LP 30, LG 150).
+//   ACTION DISCIPLINE=LP|LG  faehrt die gespeicherte Stellung an, wird in NVS
+//                            ("servo_pos") gemerkt und nach dem Boot wieder
+//                            angefahren; setzt dazu ZHOLE passend (LG 15250,
+//                            LP 29750), damit Wechsler und Zonen zusammenpassen
+//   ACTION SERVO=<0-180>     faehrt einen beliebigen Winkel an (zum Ermitteln
+//                            der Winkel, nicht gespeichert)
+//   SET SERVOLP / SERVOLG    Winkel der Stellungen; ist die Stellung gerade
+//                            aktiv, faehrt der Servo sofort nach
+// Das Signal liegt dauerhaft an, der Servo haelt seine Stellung aktiv.
+#define SERVO_PERIOD_US   20000UL   // 50 Hz
+#define SERVO_MIN_US      500UL     // 0 Grad
+#define SERVO_MAX_US      2500UL    // 180 Grad
+#define SERVO_RES_BITS    16
+#define DISC_LP           0
+#define DISC_LG           1
+#define DISC_MANUAL       2
+// Lochradius der Vorsatzscheibe je Disziplin (SET ZHOLE), wird von ACTION
+// DISCIPLINE mitgesetzt
+#define ZHOLE_LG_UM       15250UL   // Ø 30,5 mm
+#define ZHOLE_LP_UM       29750UL   // Ø 59,5 mm
+
+static bool    servoOk    = false;
+static uint8_t discipline = DISC_LP;   // aktuelle Stellung
+static uint8_t servoDeg   = 0;         // zuletzt angefahrener Winkel
+
+static const char *disciplineName(uint8_t d)
+{
+    return d == DISC_LG ? "lg" : (d == DISC_MANUAL ? "manual" : "lp");
+}
+
+static void servoWriteDeg(uint8_t deg)
+{
+    if (deg > 180) deg = 180;
+    servoDeg = deg;
+    if (!servoOk) return;
+    const uint32_t us   = SERVO_MIN_US + (uint32_t)deg * (SERVO_MAX_US - SERVO_MIN_US) / 180UL;
+    const uint32_t duty = (uint32_t)(((uint64_t)us << SERVO_RES_BITS) / SERVO_PERIOD_US);
+    ledcWrite(SERVO_PIN, duty);
+}
+
+static void setDiscipline(uint8_t d, bool persist)
+{
+    discipline = d;
+    servoWriteDeg(d == DISC_LG ? cfg.servoLgDeg : cfg.servoLpDeg);
+    if (persist) {
+        prefs.begin(NVS_NS, false);
+        prefs.putUChar("servo_pos", d);
+        prefs.end();
+    }
+}
+
+// Aus setup(): PWM starten und die zuletzt gespeicherte Stellung anfahren
+static void servoInit()
+{
+    prefs.begin(NVS_NS, true);
+    uint8_t d = prefs.getUChar("servo_pos", DISC_LP);
+    prefs.end();
+    if (d != DISC_LG) d = DISC_LP;
+    servoOk = ledcAttach(SERVO_PIN, 1000000UL / SERVO_PERIOD_US, SERVO_RES_BITS);
+    if (!servoOk) Serial.printf("# Servo: LEDC an GPIO%d nicht verfuegbar\n", SERVO_PIN);
+    setDiscipline(d, false);
+    Serial.printf("# Servo (Scheibenwechsler) GPIO%d: %s, %u Grad\n",
+                  SERVO_PIN, disciplineName(discipline), (unsigned)servoDeg);
+}
+
 static void sendStatus()
 {
     // wifi/tcp-Verbindungsstatus sind seit Rev 4.7.4 Teil von SHOWNET
@@ -2846,12 +2938,14 @@ static void sendStatus()
              "\"mac\":\"%s\",\"lane\":%u,"
              "\"uptime_s\":%llu,\"shots\":%u,\"window_ms\":%u,"
              "\"debounce_ms\":%u,\"mics\":%d,"
-             "\"buffered\":%u,\"test_mode\":%d,\"transport\":\"%s\"%s%s}\n",
+             "\"buffered\":%u,\"test_mode\":%d,\"transport\":\"%s\","
+             "\"discipline\":\"%s\",\"servo_deg\":%u%s%s}\n",
              FW_VERSION, deviceMac, cfg.lane,
              (unsigned long long)(esp_timer_get_time() / 1000000ULL),
              shotCounter, cfg.windowMs, cfg.debounceMs, NUM_AIR,
              (unsigned)((txHead - txTail + TXBUF_SLOTS) % TXBUF_SLOTS),
-             testMode ? 1 : 0, transportName(transportActive), capBuf, sndBuf);
+             testMode ? 1 : 0, transportName(transportActive),
+             disciplineName(discipline), (unsigned)servoDeg, capBuf, sndBuf);
     emitLine(line);
 }
 
@@ -2898,7 +2992,7 @@ static void sendShowConfig()
           "\"zones\":%d,\"z_hole_um\":%lu,"
           "\"paper_feed_mm\":%.2f,\"paper_speed_mmps\":%.2f,\"paper_auto\":%d,"
           "\"paper_trigger\":\"%s\",\"paper_dir_invert\":%d,"
-          "\"paper_jog_speed_mmps\":%.2f}\n",
+          "\"paper_jog_speed_mmps\":%.2f,\"servo_lp_deg\":%u,\"servo_lg_deg\":%u}\n",
           deviceMac, cfg.lane,
           cfg.debounceMs, cfg.rejectLockoutMs, cfg.sendRejects ? 1 : 0,
           cfg.windowMs, cfg.debug,
@@ -2923,7 +3017,7 @@ static void sendShowConfig()
           cfg.paperTrigger == PAPER_TRIG_ANY ? "any"
               : (cfg.paperTrigger == PAPER_TRIG_CLEAN ? "clean" : "piezo"),
           cfg.paperDirInvert ? 1 : 0,
-          cfg.paperJogSpeedMmS);
+          cfg.paperJogSpeedMmS, (unsigned)cfg.servoLpDeg, (unsigned)cfg.servoLgDeg);
     (void)n;
     emitLine(line);
 }
@@ -5509,6 +5603,16 @@ static void sendHelp()
         "#                            Vorschub (state skipped); laeuft gerade ein",
         "#                            Vorschub, folgt er direkt danach (state queued)",
         "#",
+        "# === Scheibenwechsler LP/LG (Servo) ===",
+        "#   SET SERVOLP=<0-180>      Servo-Winkel der LP-Stellung (Default 30)",
+        "#   SET SERVOLG=<0-180>      Servo-Winkel der LG-Stellung (Default 150)",
+        "#                            ist die Stellung aktiv, faehrt der Servo sofort nach",
+        "#   ACTION DISCIPLINE=LP|LG  faehrt die Stellung an (wird gespeichert und nach",
+        "#                            dem Neustart wieder angefahren) und setzt ZHOLE",
+        "#                            passend (LG 15250, LP 29750)",
+        "#   ACTION SERVO=<0-180>     faehrt einen beliebigen Winkel an (zum Ermitteln",
+        "#                            der Winkel, wird nicht gespeichert)",
+        "#",
         "# === Debug / Analyse ===",
         "#   SET DEBUG=<0-3>          shot/reject-Telegramme gehen seit Rev 4.6.1 IMMER",
         "#                            raus (jede Sequenz-Nummer kommt bei der Anzeige an,",
@@ -6015,6 +6119,21 @@ static bool handleSet(const String &raw)
         cfg.paperSpeedMmS = v;
         saveVal<float>("paper_mmps", cfg.paperSpeedMmS);
         emitf("{\"type\":\"ok\",\"set\":\"paperspeed\",\"value\":%.2f}\n", cfg.paperSpeedMmS);
+    } else if (key == "SERVOLP" || key == "SERVOLG") {
+        // Scheibenwechsler (Rev 4.25.0): Winkel der LP-/LG-Stellung. Ist die
+        // Stellung gerade aktiv, faehrt der Servo sofort nach (zum Einstellen).
+        const bool lp = (key == "SERVOLP");
+        long v = val.toInt();
+        bool numOk = val.length() > 0;
+        for (size_t i = 0; i < val.length() && numOk; i++) if (!isDigit(val[i])) numOk = false;
+        if (!numOk || v < 0 || v > 180) {
+            emitf("{\"type\":\"error\",\"msg\":\"%s 0-180\"}\n", lp ? "servolp" : "servolg");
+            return true;
+        }
+        if (lp) { cfg.servoLpDeg = (uint8_t)v; saveVal<uint8_t>("servo_lp", cfg.servoLpDeg); }
+        else    { cfg.servoLgDeg = (uint8_t)v; saveVal<uint8_t>("servo_lg", cfg.servoLgDeg); }
+        if (discipline == (lp ? DISC_LP : DISC_LG)) setDiscipline(discipline, false);
+        emitf("{\"type\":\"ok\",\"set\":\"%s\",\"value\":%ld}\n", lp ? "servolp" : "servolg", v);
     } else if (key == "PAPERAUTO") {
         long v = val.toInt();
         if (v != 0 && v != 1) { emitLine("{\"type\":\"error\",\"msg\":\"paperauto 0|1\"}\n"); return true; }
@@ -6165,6 +6284,35 @@ static void handleActionCommand(const String &upperRest)
         emitf("{\"type\":\"ok\",\"action\":\"light\",\"state\":\"%s\"}\n",
               lightOverride == LIGHT_FORCE_ON ? "on"
                   : (lightOverride == LIGHT_FORCE_OFF ? "off" : "auto"));
+        return;
+    }
+    // Scheibenwechsler LP/LG (Rev 4.25.0, siehe setDiscipline())
+    if (upperRest.startsWith("DISCIPLINE=")) {
+        String v = upperRest.substring(11);
+        if (v == "LP")      setDiscipline(DISC_LP, true);
+        else if (v == "LG") setDiscipline(DISC_LG, true);
+        else { emitLine("{\"type\":\"error\",\"msg\":\"action discipline lp|lg\"}\n"); return; }
+        // Lochradius der Vorsatzscheibe mitsetzen (ein spaeteres SET ZHOLE
+        // kann ihn weiterhin ueberschreiben)
+        cfg.zHoleUm = discipline == DISC_LG ? ZHOLE_LG_UM : ZHOLE_LP_UM;
+        saveVal<uint32_t>("z_hole", cfg.zHoleUm);
+        emitf("{\"type\":\"ok\",\"action\":\"discipline\",\"state\":\"%s\",\"servo_deg\":%u,"
+              "\"z_hole_um\":%lu}\n",
+              disciplineName(discipline), (unsigned)servoDeg, (unsigned long)cfg.zHoleUm);
+        return;
+    }
+    if (upperRest.startsWith("SERVO=")) {
+        String v = upperRest.substring(6);
+        bool numOk = v.length() > 0;
+        for (size_t i = 0; i < v.length() && numOk; i++) if (!isDigit(v[i])) numOk = false;
+        long deg = v.toInt();
+        if (!numOk || deg < 0 || deg > 180) {
+            emitLine("{\"type\":\"error\",\"msg\":\"action servo 0-180\"}\n");
+            return;
+        }
+        discipline = DISC_MANUAL;
+        servoWriteDeg((uint8_t)deg);
+        emitf("{\"type\":\"ok\",\"action\":\"servo\",\"servo_deg\":%u}\n", (unsigned)servoDeg);
         return;
     }
     if (upperRest == "TARGETCHANGE") {
@@ -7373,6 +7521,9 @@ void setup()
     paperEnable(false);
     pinMode(PAPER_SW_FWD_PIN, INPUT_PULLUP);
     pinMode(PAPER_SW_REV_PIN, INPUT_PULLUP);
+
+    // Scheibenwechsler LP/LG (Rev 4.25.0)
+    servoInit();
 
     // Adapter-UART (Rev 4.23.0): immer aktiv - Befehle werden in jedem
     // TRANSPORTMODE angenommen (z.B. SET TRANSPORTMODE), Telegramme gehen

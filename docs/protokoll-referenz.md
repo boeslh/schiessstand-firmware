@@ -7,7 +7,7 @@ kann. Beschreibt den **Ist-Zustand**, keine geplanten Erweiterungen (dafür sieh
 `docs/remote-interaktion-konzept.md` im selben Repo).
 
 - Firmware-Datei: `src/schiessstand_firmware.ino`
-- Firmware-Version zum Zeitpunkt dieser Doku: **4.24.0**
+- Firmware-Version zum Zeitpunkt dieser Doku: **4.25.0**
 - Bei Abweichungen zwischen diesem Dokument und dem Quellcode gilt der
   Quellcode als maßgeblich.
 - Rev 4.9.0 hat die erste Umsetzungsstufe aus
@@ -137,6 +137,13 @@ kann. Beschreibt den **Ist-Zustand**, keine geplanten Erweiterungen (dafür sieh
   Prüfung, Kennung im Image und automatischem Rücksprung ohne `OTA CONFIRM`.
   Host-Werkzeug `tools/ota_update.py`. Befehlszeilen dürfen jetzt bis 1100
   Zeichen lang sein (vorher 220).
+
+- Rev 4.25.0: **Scheibenwechsler Luftpistole/Luftgewehr per Servo** (GPIO2).
+  Neu `ACTION DISCIPLINE=LP|LG` (Umschalten der Disziplin, setzt `ZHOLE`
+  mit) und `ACTION SERVO=<0-180>` (5.5), `SET
+  SERVOLP`/`SET SERVOLG` (5.2, Default 30°/150°). `status` trägt
+  `discipline` und `servo_deg`, `config` `servo_lp_deg` und `servo_lg_deg`.
+
 ---
 
 ## 1. Systemüberblick
@@ -355,6 +362,8 @@ Bei aktivem MCPWM-Capture (siehe `capture`):
 | `buffered` | uint | Anzahl aktuell im Reconnect-Ringpuffer wartender `shot`/`reject`-Zeilen (siehe 3.7) |
 | `test_mode` | 0/1 | ob `SET TESTMODE=1` aktiv ist |
 | `transport` | `"wlan"`/`"hybrid"`/`"serial"` | **seit Rev 4.23.0**: aktiver Ausgabeweg (`SET TRANSPORTMODE`, siehe 2.1) |
+| `discipline` | `"lp"`/`"lg"`/`"manual"` | **seit Rev 4.25.0**: Stellung des Scheibenwechslers (`ACTION DISCIPLINE`); `"manual"` nach `ACTION SERVO=<winkel>` |
+| `servo_deg` | 0-180 | **seit Rev 4.25.0**: zuletzt angefahrener Servo-Winkel |
 | `capture` | `"isr"`\|`"mcpwm"` | **seit Rev 4.13.0**: **tatsächlich aktive** Zeitstempel-Erfassung der Luft-Mics. Kann trotz `SET CAPTURE=MCPWM` `"isr"` sein, wenn die MCPWM-Initialisierung beim Boot fehlschlug (Grund steht in der seriellen Boot-Ausgabe) |
 | `cap_sync_ns` | int | nur bei `capture:"mcpwm"`: Boot-Prüfung des Gruppen-Syncs (Soft-Catch Gruppe 1 gegen Anker aus Gruppe 0). Der Wert ist die Differenz zweier Callback-Latenzen, normal also nahe 0 (Betrag typ. < 2000). Bei mehr als ±20000 wäre der Boot auf ISR zurückgefallen |
 | `cap_check_ns` | int | nur bei `capture:"mcpwm"`: letzte Gegenprüfung der Zeitbasis (alle 10 s in Ruhephasen). Ebenfalls Differenz zweier Callback-Latenzen, normal nahe 0 (Betrag typ. < 2000) und ohne Trend über die Betriebszeit |
@@ -407,7 +416,7 @@ Gesendet: auf `SHOW`-Befehl, und automatisch am Ende von `CAL START`
  "test_cooldown_ms":3000,"offset_x_um":0,"offset_y_um":0,
  "temp_set_c":20.0,"dht":0,"raw_log":0,"zones":0,"z_hole_um":0,
  "paper_feed_mm":50.00,"paper_speed_mmps":5.00,"paper_auto":1,
- "paper_trigger":"piezo","paper_dir_invert":1,"paper_jog_speed_mmps":75.00}
+ "paper_trigger":"piezo","paper_dir_invert":1,"paper_jog_speed_mmps":75.00,"servo_lp_deg":30,"servo_lg_deg":150}
 ```
 
 Feldbedeutung deckungsgleich mit den `SET`-Parametern in Abschnitt 5 (gleicher
@@ -801,7 +810,7 @@ Werte case-sensitiv.
 | `TEMP` | -20.0..50.0 (°C) | 20.0 | – | **seit Rev 4.20.0** (ersetzt `SOUNDSPEED`): Ersatztemperatur für die Schallgeschwindigkeit `c = 331,3·√(1+T/273,15)` bei `DHT=0` bzw. ohne gültige Messung (20 °C → 343,2 m/s). Antwort `{"type":"ok","set":"temp","value":20.0,"active_mps":343.21}` |
 | `SOUNDSPEED` | – | – | – | **seit Rev 4.20.0 entfallen**, Antwort `error` - siehe `TEMP` |
 | `ZONES` | 0/1 | 0 | – | **seit Rev 4.17.0**: Zonen-Kalibrierung an (wirkt nur mit `ZHOLE>0` und `ALGO=CLASSIC`), siehe 7.3c. Antwort `{"type":"ok","set":"zones","value":1,"active":1}` |
-| `ZHOLE` | 0–60000 | 0 | 0.001 mm | **seit Rev 4.17.0**: Radius des Lochs der Vorsatzscheibe (Zone A). LG 15250 (Ø 30,5 mm), LP 29750 (Ø 59,5 mm) - der Stand-PC setzt den Wert beim Scheibenwechsel je Scheibentyp. 0 = Zonen wirkungslos |
+| `ZHOLE` | 0–60000 | 0 | 0.001 mm | **seit Rev 4.17.0**: Radius des Lochs der Vorsatzscheibe (Zone A). LG 15250 (Ø 30,5 mm), LP 29750 (Ø 59,5 mm) - der Stand-PC setzt den Wert beim Scheibenwechsel je Scheibentyp; seit Rev 4.25.0 setzt `ACTION DISCIPLINE=LG|LP` ihn automatisch mit. 0 = Zonen wirkungslos |
 | `ZBAND` | 0–100000 | 45000 | 0.001 mm | **seit Rev 4.17.0**: halbe Breite des Schussbands (Grenze Zone B/C bei \|x\| = `ZBAND`) |
 | `ZBLEND` | 0–10000 | 2250 | 0.001 mm | **seit Rev 4.17.0**: lineare Überblendung ± um jede Zonengrenze (ein Diabolo am Rand trifft beide Bereiche) |
 | `ZCAL` | `<A\|B\|C>,<dist0>,…,<dist5>,<offx>,<offy>` bzw. `<A\|B\|C>,OFF` | OFF | 0.001 mm | **seit Rev 4.17.0**: Satz einer Zone, atomar (alle 8 Werte geprüft, dann geschrieben). Seit Rev 4.20.0 ohne Schallgeschwindigkeit: `dist` ±10000 wie `DIST<i>`, `offx/offy` ±50000. `OFF` = Zone nutzt die Basiswerte. Antwort `{"type":"ok","set":"zcal","zone":"A","valid":1}` |
@@ -813,6 +822,8 @@ Werte case-sensitiv.
 | `PAPERTRIGGER` | `ANY`\|`PIEZO`\|`CLEAN` | `PIEZO` | – | wann automatisch vorgeschoben wird |
 | `PAPERDIR` | 0\|1 | 1 | – | Vorschub-Drehrichtung invertieren |
 | `PAPERJOGSPEED` | 1.0-100.0 (mm/s) | 75.0 | – | Geschwindigkeit manueller Dauerbetrieb (Kippschalter) |
+| `SERVOLP` | 0-180 (Grad) | 30 | – | **seit Rev 4.25.0**: Servo-Winkel der LP-Stellung des Scheibenwechslers. Steht der Wechsler gerade auf LP, fährt der Servo sofort nach (zum Einstellen) |
+| `SERVOLG` | 0-180 (Grad) | 150 | – | **seit Rev 4.25.0**: dto. LG-Stellung |
 | `CALSHOTS` | 3-20 | 10 | – | Anzahl Kalibrier-Schüsse für `CAL START` |
 | `DIST0`..`DIST5` | -10000..10000 (0.001 mm) | 0 | – | **seit Rev 4.20.0** (ersetzt `OFS0..OFS5`): Entfernungskorrektur je Mikrofon entlang seiner Linie zum Scheibenmittelpunkt, positiv = weiter weg (normalerweise durch `CAL START` gesetzt). Nahe der Scheibenmitte entspricht 1 mm etwa 2,9 µs Laufzeit. `OFS<i>` antwortet mit `error` |
 | `MICEN0`..`MICEN5` | 0\|1 | 1 | – | Mikrofonkanal für Auswertung UND Kalibrierung berücksichtigen |
@@ -877,6 +888,8 @@ Konfiguration zu ändern.
 | `ACTION LIGHT=ON` | schaltet die Standbeleuchtung (GPIO22) sofort fest an, **pausiert** die automatische Verbindungsanzeige (3.8) komplett | `{"type":"ok","action":"light","state":"on"}` |
 | `ACTION LIGHT=OFF` | wie `ON`, aber fest aus | `{"type":"ok","action":"light","state":"off"}` |
 | `ACTION LIGHT=AUTO` | gibt die Kontrolle zurück an die automatische Verbindungsanzeige | `{"type":"ok","action":"light","state":"auto"}` |
+| `ACTION DISCIPLINE=LP` / `=LG` | **seit Rev 4.25.0**: Umschalten der Disziplin. Fährt den Scheibenwechsler in die LP- bzw. LG-Stellung (`SET SERVOLP`/`SERVOLG`) und setzt den Lochradius der Vorsatzscheibe `ZHOLE` passend (LP 29750, LG 15250) - der Host braucht dafür nur diesen einen Befehl, ein anschließendes `SET ZHOLE` überschreibt den Wert. Stellung und `ZHOLE` werden gespeichert, die Stellung wird nach einem Neustart wieder angefahren. Servo an GPIO2, 50 Hz, 500-2500 µs für 0-180°; steigender Winkel = gegen den Uhrzeigersinn, LP (nach rechts gedreht) hat daher den kleineren Winkel. Das Signal liegt dauerhaft an, der Servo hält die Stellung aktiv | `{"type":"ok","action":"discipline","state":"lp","servo_deg":30,"z_hole_um":29750}` |
+| `ACTION SERVO=<0-180>` | **seit Rev 4.25.0**: fährt einen beliebigen Winkel an, zum Ermitteln der Winkel für `SERVOLP`/`SERVOLG`. Wird nicht gespeichert, `discipline` steht danach auf `"manual"` | `{"type":"ok","action":"servo","servo_deg":90}` |
 | `ACTION TARGETCHANGE` | Scheibenwechsel/Papiervorschub (neue Scheibe, Probe → Wertung) um `PAPERFEED` mm: kein `shot`-Telegramm, kein Zähler-Inkrement, kein Abschluss-Telegramm (siehe 7.5). **Seit Rev 4.22.0:** bei `PAPERAUTO=0` kein Vorschub; läuft gerade ein Vorschub, wird der Scheibenwechsel vorgemerkt und direkt danach ausgeführt (höchstens einer, manuelles Einfädeln verwirft ihn) | `{"type":"ok","action":"targetchange","state":"started"}`, `..."state":"queued"}`, `..."state":"skipped","reason":"paperauto"}` oder (nur während des manuellen Einfädelns) `{"type":"error","msg":"paper feed busy"}` |
 
 `ACTION LIGHT`-Zustand ist **nicht NVS-persistent** - nach jedem Reboot
@@ -1012,6 +1025,9 @@ senden (Empfangspuffer 2048 Byte).
   Update wartet auf `OTA CONFIRM`), `ota_prev` (Partition der vorherigen
   Firmware), `ota_boots` (Neustarts ohne Bestätigung), `ota_res` (Ergebnis
   des letzten Updates).
+- **Seit Rev 4.25.0:** `servo_lp`/`servo_lg` (`SET SERVOLP`/`SERVOLG`) und
+  `servo_pos` (zuletzt per `ACTION DISCIPLINE` gewählte Stellung, 0 = LP,
+  1 = LG).
 
 ## 7. Fachliches Modell (Positionsmessung)
 

@@ -1,6 +1,16 @@
 /*
  * ============================================================================
  *  Elektronischer Schießstand – ESP32 Firmware
+ *  Rev 4.26.0 – Neue Werks-Defaults (gelten nur fuer frisch geflashte bzw. per
+ *              FACTORY zurueckgesetzte Geraete, gespeicherte NVS-Werte bleiben):
+ *              HOST=192.168.9.2, PORT=9201, STATIC=1, IP=192.168.9.21,
+ *              SUBNET=255.255.255.0, GW=192.168.9.1, LANE=1,
+ *              TRANSPORTMODE=WLAN, PAPERSPEED=20, PAPERDIR=0,
+ *              SERVOLP=45, SERVOLG=133 (im Test ermittelt, vorher 30/150).
+ *              Warnhinweis, wenn PORT nicht im Bereich 9200-9299 liegt
+ *              (PORT_WARN_MIN/MAX): beim Start auf der USB-Konsole und als
+ *              Feld "warning" in der ok-Antwort von SET PORT. Der Port wird
+ *              trotzdem uebernommen.
  *  Rev 4.25.0 – Scheibenwechsler Luftpistole/Luftgewehr per Servo:
  *              - Servo an SERVO_PIN (GPIO2, board_layout.h), LEDC-PWM 50 Hz,
  *                500-2500 us fuer 0-180 Grad (steigender Winkel = gegen den
@@ -1252,7 +1262,12 @@
 // Konstanten & Werks-Defaults (greifen nur bei leerem NVS)
 // ---------------------------------------------------------------------------
 
-#define FW_VERSION   "4.25.0"
+#define FW_VERSION   "4.26.0"
+
+// Rev 4.26.0: erwarteter Bereich fuer SET PORT - ausserhalb nur Warnhinweis
+#define PORT_WARN_MIN  9200
+#define PORT_WARN_MAX  9299
+#define PORT_OUT_OF_RANGE(p) ((p) < PORT_WARN_MIN || (p) > PORT_WARN_MAX)
 #define SERIAL_BAUD  115200
 #define NVS_NS       "schiessstd"     // NVS-Namespace
 
@@ -1591,7 +1606,7 @@ struct DeviceConfig {
                             // 0.0-150.0, Default 50.0)
     float    paperSpeedMmS; // Vorschub-Geschwindigkeit in mm/s, gilt fuer
                             // die erste Haelfte der Strecke (SET PAPERSPEED,
-                            // 0.5-30.0, Default 5.0) - siehe
+                            // 0.5-30.0, Default 20.0 seit Rev 4.26.0) - siehe
                             // servicePaperStepper() fuer das Abbrems-Profil
                             // in der zweiten Haelfte
     bool     paperAuto;    // Automatischen Vorschub nach einer Ausloesung
@@ -1602,15 +1617,16 @@ struct DeviceConfig {
                             // (SET PAPERTRIGGER=ANY|PIEZO|CLEAN, Default
                             // PIEZO) - siehe PAPER_TRIG_*-Defines oben
     bool     paperDirInvert; // Vorschub-Drehrichtung invertieren (SET
-                            // PAPERDIR=0|1, Default 1) - gleicht eine beim
+                            // PAPERDIR=0|1, Default 0 seit Rev 4.26.0) - gleicht eine beim
                             // Anschluss vertauschte Motorwicklung/Kabel-
                             // Reihenfolge aus, ohne die Hardware zu aendern.
-                            // Default 1 (invertiert), da die unveraenderte
-                            // DIR-Polaritaet (0) beim TMC2209 in Testmode-
-                            // Messungen rueckwaerts statt vorwaerts lief.
+                            // Rev 4.8.9 - 4.25.0 war der Default 1, da die
+                            // unveraenderte DIR-Polaritaet (0) beim TMC2209 in
+                            // Testmode-Messungen rueckwaerts lief; seit Rev
+                            // 4.26.0 wieder 0 (aktuelle Verdrahtung).
     uint8_t  servoLpDeg;   // Scheibenwechsler: Servo-Winkel fuer Luftpistole
-                            // (SET SERVOLP, 0-180, Default 30) - Rev 4.25.0
-    uint8_t  servoLgDeg;   // dto. Luftgewehr (SET SERVOLG, Default 150)
+                            // (SET SERVOLP, 0-180, Default 45) - Rev 4.25.0
+    uint8_t  servoLgDeg;   // dto. Luftgewehr (SET SERVOLG, Default 133)
     float    paperJogSpeedMmS; // Geschwindigkeit fuer den manuellen Dauer-
                             // betrieb (Einfaedeln) in mm/s (SET
                             // PAPERJOGSPEED, PAPER_JOG_SPEED_MIN_MMPS-
@@ -1649,8 +1665,8 @@ static void loadConfig()
     netPendingLoaded = prefs.getBool("net_pnd", false);
     cfg.ssid       = prefs.getString("ssid", "");
     cfg.pass       = prefs.getString("pass", "");
-    cfg.host       = prefs.getString("host", "192.168.1.10");
-    cfg.port       = prefs.getUShort("port", 9000);
+    cfg.host       = prefs.getString("host", "192.168.9.2");     // Default seit Rev 4.26.0
+    cfg.port       = prefs.getUShort("port", 9201);              // Default seit Rev 4.26.0
     cfg.lane       = prefs.getUShort("lane", 1);
     cfg.debounceMs = prefs.getUInt("debounce", 100);
     cfg.rejectLockoutMs = prefs.getUInt("reject_lock", 5);
@@ -1718,18 +1734,19 @@ static void loadConfig()
         }
     }
     cfg.paperFeedMm   = prefs.getFloat("paper_mm", 50.0f);
-    cfg.paperSpeedMmS = prefs.getFloat("paper_mmps", 5.0f);
+    cfg.paperSpeedMmS = prefs.getFloat("paper_mmps", 20.0f);   // Default seit Rev 4.26.0 (vorher 5.0)
     cfg.paperAuto     = prefs.getBool("paper_auto", true);
     cfg.paperTrigger  = prefs.getUChar("paper_trig", PAPER_TRIG_PIEZO);
-    cfg.paperDirInvert = prefs.getBool("paper_dir", true);
+    cfg.paperDirInvert = prefs.getBool("paper_dir", false);    // Default seit Rev 4.26.0 (vorher 1)
     cfg.paperJogSpeedMmS = prefs.getFloat("paper_jog", 75.0f);
-    cfg.servoLpDeg = prefs.getUChar("servo_lp", 30);
-    cfg.servoLgDeg = prefs.getUChar("servo_lg", 150);
-    if (cfg.servoLpDeg > 180) cfg.servoLpDeg = 30;
-    if (cfg.servoLgDeg > 180) cfg.servoLgDeg = 150;
-    cfg.staticIP   = prefs.getBool("static_ip", false);
-    cfg.ip         = prefs.getString("ip", "");
-    cfg.gateway    = prefs.getString("gateway", "");
+    cfg.servoLpDeg = prefs.getUChar("servo_lp", 45);     // Default seit Rev 4.26.0 (vorher 30)
+    cfg.servoLgDeg = prefs.getUChar("servo_lg", 133);    // Default seit Rev 4.26.0 (vorher 150)
+    if (cfg.servoLpDeg > 180) cfg.servoLpDeg = 45;
+    if (cfg.servoLgDeg > 180) cfg.servoLgDeg = 133;
+    // Netzwerk-Defaults seit Rev 4.26.0 (vorher DHCP, IP/GW leer)
+    cfg.staticIP   = prefs.getBool("static_ip", true);
+    cfg.ip         = prefs.getString("ip", "192.168.9.21");
+    cfg.gateway    = prefs.getString("gateway", "192.168.9.1");
     cfg.subnet     = prefs.getString("subnet", "255.255.255.0");
     cfg.dns        = prefs.getString("dns", "");
     cfg.pskHex     = prefs.getString("psk", AUTH_PSK_DEFAULT_HEX);
@@ -5401,14 +5418,15 @@ static void sendHelp()
         "# === Netzwerk / Verbindung ===",
         "#   SET SSID=<text>          WLAN-Name (leer = WLAN aus, Reboot noetig)",
         "#   SET PASS=<text>          WLAN-Passwort (Reboot noetig)",
-        "#   SET HOST=<ip/host>       Ziel-Host des Stand-PC (Reboot noetig)",
-        "#   SET PORT=<1-65535>       TCP-Port des Stand-PC (Reboot noetig)",
-        "#   SET STATIC=<0|1>         Statische IP an/aus (Reboot noetig)",
-        "#   SET IP=<ip>              Statische IP-Adresse (Reboot noetig)",
-        "#   SET GW=<ip>              Gateway, auch: GATEWAY (Reboot noetig)",
-        "#   SET SUBNET=<mask>        Subnetzmaske (Reboot noetig)",
+        "#   SET HOST=<ip/host>       Ziel-Host des Stand-PC (Default 192.168.9.2, Reboot noetig)",
+        "#   SET PORT=<1-65535>       TCP-Port des Stand-PC (Default 9201, Reboot noetig),",
+        "#                            Warnhinweis ausserhalb 9200-9299",
+        "#   SET STATIC=<0|1>         Statische IP an/aus (Default 1, Reboot noetig)",
+        "#   SET IP=<ip>              Statische IP-Adresse (Default 192.168.9.21, Reboot noetig)",
+        "#   SET GW=<ip>              Gateway, auch: GATEWAY (Default 192.168.9.1, Reboot noetig)",
+        "#   SET SUBNET=<mask>        Subnetzmaske (Default 255.255.255.0, Reboot noetig)",
         "#   SET DNS=<ip>             DNS-Server, leer = Gateway (Reboot noetig)",
-        "#   SET LANE=<1-999>         Bahnnummer",
+        "#   SET LANE=<1-999>         Bahnnummer (Default 1)",
         "#   SET SENDREJECT=<0|1>     0 (Default): reject-Telegramme nur ueber Serial, ohne",
         "#                            seq (Stand-PC sieht keine seq-Luecken); 1: auch per",
         "#                            TCP, mit fortlaufender seq wie shot",
@@ -5585,12 +5603,12 @@ static void sendHelp()
         "# === Papier ===",
         "#   SET PAPERFEED=<0.0-150.0>      Papiervorschub je Schuss in mm (Default 50.0)",
         "#   SET PAPERSPEED=<0.5-30.0> Vorschub-Geschwindigkeit in mm/s fuer die erste",
-        "#                            Haelfte der Strecke, danach Abbremsrampe (Default 5.0)",
+        "#                            Haelfte der Strecke, danach Abbremsrampe (Default 20.0)",
         "#   SET PAPERAUTO=<0|1>      Automatischen Vorschub durchfuehren (Default 1/an)",
         "#   SET PAPERTRIGGER=<ANY|PIEZO|CLEAN>  Wann automatisch vorgeschoben wird:",
         "#                            ANY=jede Ausloesung, PIEZO=nur wenn das Piezo",
         "#                            ausgeloest hat (Default), CLEAN=nur bei \"clean\"-Schuss",
-        "#   SET PAPERDIR=<0|1>       Vorschub-Drehrichtung invertieren (Default 1),",
+        "#   SET PAPERDIR=<0|1>       Vorschub-Drehrichtung invertieren (Default 0),",
         "#                            gleicht vertauschte Motoranschluesse softwareseitig aus",
         "#   SET PAPERJOGSPEED=<1.0-100.0>  Geschwindigkeit fuer den manuellen Dauer-",
         "#                            betrieb (Einfaedeln, Kippschalter) in mm/s (Default 75.0)",
@@ -5604,8 +5622,8 @@ static void sendHelp()
         "#                            Vorschub, folgt er direkt danach (state queued)",
         "#",
         "# === Scheibenwechsler LP/LG (Servo) ===",
-        "#   SET SERVOLP=<0-180>      Servo-Winkel der LP-Stellung (Default 30)",
-        "#   SET SERVOLG=<0-180>      Servo-Winkel der LG-Stellung (Default 150)",
+        "#   SET SERVOLP=<0-180>      Servo-Winkel der LP-Stellung (Default 45)",
+        "#   SET SERVOLG=<0-180>      Servo-Winkel der LG-Stellung (Default 133)",
         "#                            ist die Stellung aktiv, faehrt der Servo sofort nach",
         "#   ACTION DISCIPLINE=LP|LG  faehrt die Stellung an (wird gespeichert und nach",
         "#                            dem Neustart wieder angefahren) und setzt ZHOLE",
@@ -5693,7 +5711,13 @@ static bool handleSet(const String &raw)
         if (p < 1 || p > 65535) { emitLine("{\"type\":\"error\",\"msg\":\"port 1-65535\"}\n"); return true; }
         armNetWatchdogIfNeeded();
         cfg.port = (uint16_t)p; saveVal<uint16_t>("port", cfg.port);
-        emitf("{\"type\":\"ok\",\"set\":\"port\",\"reboot_required\":true}\n");
+        if (PORT_OUT_OF_RANGE(cfg.port)) {
+            emitf("{\"type\":\"ok\",\"set\":\"port\",\"reboot_required\":true,"
+                  "\"warning\":\"port %u ausserhalb %d-%d\"}\n",
+                  cfg.port, PORT_WARN_MIN, PORT_WARN_MAX);
+        } else {
+            emitf("{\"type\":\"ok\",\"set\":\"port\",\"reboot_required\":true}\n");
+        }
     } else if (key == "TRANSPORTMODE") {
         // Rev 4.23.0. Wirkt nach REBOOT und faellt wie SSID/HOST/... unter das
         // Netzwerk-Sicherheitsnetz (NET CONFIRM binnen 3 min, sonst zurueck)
@@ -7448,6 +7472,10 @@ void setup()
     otaBootCheck();                // Boot nach OTA-Update? (ggf. Ruecksprung)
     initDeviceMac();
     loadConfig();
+    if (PORT_OUT_OF_RANGE(cfg.port)) {
+        Serial.printf("# WARNUNG: PORT=%u liegt ausserhalb %d-%d - bitte pruefen (SET PORT=...)\n",
+                      cfg.port, PORT_WARN_MIN, PORT_WARN_MAX);
+    }
     applyMicGeometryCfg();
     applySoundSpeed();
 

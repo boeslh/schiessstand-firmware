@@ -7,7 +7,7 @@ kann. Beschreibt den **Ist-Zustand**, keine geplanten Erweiterungen (dafür sieh
 `docs/remote-interaktion-konzept.md` im selben Repo).
 
 - Firmware-Datei: `src/schiessstand_firmware.ino`
-- Firmware-Version zum Zeitpunkt dieser Doku: **4.25.0**
+- Firmware-Version zum Zeitpunkt dieser Doku: **4.26.0**
 - Bei Abweichungen zwischen diesem Dokument und dem Quellcode gilt der
   Quellcode als maßgeblich.
 - Rev 4.9.0 hat die erste Umsetzungsstufe aus
@@ -143,6 +143,16 @@ kann. Beschreibt den **Ist-Zustand**, keine geplanten Erweiterungen (dafür sieh
   mit) und `ACTION SERVO=<0-180>` (5.5), `SET
   SERVOLP`/`SET SERVOLG` (5.2, Default 30°/150°). `status` trägt
   `discipline` und `servo_deg`, `config` `servo_lp_deg` und `servo_lg_deg`.
+
+- Rev 4.26.0: **Neue Werks-Defaults** (nur für frisch geflashte bzw. per
+  `FACTORY` zurückgesetzte Geräte, gespeicherte Werte bleiben): `HOST`
+  192.168.9.2, `PORT` 9201, `STATIC` 1, `IP` 192.168.9.21, `SUBNET`
+  255.255.255.0, `GW` 192.168.9.1, `LANE` 1, `TRANSPORTMODE` WLAN,
+  `PAPERSPEED` 20.0, `PAPERDIR` 0, `SERVOLP` 45, `SERVOLG` 133 (im Test
+  ermittelt, vorher 30/150). **Warnhinweis**, wenn `PORT` nicht in
+  9200-9299 liegt: beim Start als `# WARNUNG: ...` auf der USB-Konsole und
+  als Feld `"warning"` in der Antwort auf `SET PORT`. Der Port wird
+  trotzdem übernommen.
 
 ---
 
@@ -416,7 +426,7 @@ Gesendet: auf `SHOW`-Befehl, und automatisch am Ende von `CAL START`
  "test_cooldown_ms":3000,"offset_x_um":0,"offset_y_um":0,
  "temp_set_c":20.0,"dht":0,"raw_log":0,"zones":0,"z_hole_um":0,
  "paper_feed_mm":50.00,"paper_speed_mmps":5.00,"paper_auto":1,
- "paper_trigger":"piezo","paper_dir_invert":1,"paper_jog_speed_mmps":75.00,"servo_lp_deg":30,"servo_lg_deg":150}
+ "paper_trigger":"piezo","paper_dir_invert":1,"paper_jog_speed_mmps":75.00,"servo_lp_deg":45,"servo_lg_deg":133}
 ```
 
 Feldbedeutung deckungsgleich mit den `SET`-Parametern in Abschnitt 5 (gleicher
@@ -437,7 +447,7 @@ Gesendet nur auf `SHOWNET`-Befehl (nicht automatisch bei Connect).
 
 ```json
 {"type":"confignet","mac":"AA:BB:CC:DD:EE:FF","ssid":"MeinWLAN","pass":"****",
- "host":"192.168.1.10","port":9000,"static_ip":0,"ip":"","gateway":"",
+ "host":"192.168.9.2","port":9201,"static_ip":1,"ip":"192.168.9.21","gateway":"192.168.9.1",
  "subnet":"255.255.255.0","dns":"","wifi_ip":"192.168.1.42",
  "tcp_connected":true,"transport":"wlan","transport_active":"wlan",
  "link_baud":115200,"link_auth":1,"link_host_ok":0,"net_pending":false}
@@ -767,8 +777,8 @@ Werte case-sensitiv.
 |---|---|---|---|---|
 | `SSID` | Text | `""` (WLAN aus) | ✅ | WLAN-Name |
 | `PASS` | Text | `""` | ✅ | WLAN-Passwort |
-| `HOST` | IP/Hostname | `192.168.1.10` | ✅ | Ziel-Host (Stand-PC) |
-| `PORT` | 1-65535 | 9000 | ✅ | TCP-Port des Stand-PC |
+| `HOST` | IP/Hostname | `192.168.9.2` | ✅ | Ziel-Host (Stand-PC) |
+| `PORT` | 1-65535 | 9201 | ✅ | TCP-Port des Stand-PC. Außerhalb 9200-9299 (seit Rev 4.26.0) Warnhinweis: `{"type":"ok","set":"port","reboot_required":true,"warning":"port 9002 ausserhalb 9200-9299"}`, beim Start `# WARNUNG: ...` auf USB |
 | `TRANSPORTMODE` | `WLAN`\|`HYBRID`\|`SERIAL` | `WLAN` | ✅ | **seit Rev 4.23.0**: Ausgabeweg der Telegramme, siehe 2.1. Wirkt nach `REBOOT`. Antwort `{"type":"ok","set":"transportmode","value":"SERIAL","reboot_required":true}`, bei `HYBRID`/`SERIAL` ohne PSK zusätzlich `warn` |
 | `LINKBAUD` | 9600-921600 | 115200 | ✅ | **seit Rev 4.23.0**: Baudrate des Adapter-UART, wirkt nach `REBOOT` |
 | `LINKAUTH` | 0/1 | 1 | – | **seit Rev 4.23.0**: Signatur auf dem Adapter-UART. `0` = Telegramme ohne Signatur-Präfix, Befehle ohne Prüfung (jeder mit Zugang zum Adapter im LAN kann dann Befehle senden). Wirkt sofort; die `ok`-Antwort geht noch mit der bisherigen Einstellung raus. Bei aktivem `HYBRID`/`SERIAL` und `0` mit `warn`. TCP und USB-Konsole sind davon nicht betroffen |
@@ -817,19 +827,19 @@ Werte case-sensitiv.
 | `RAWLOG` | 0/1 | 0 | – | **seit Rev 4.16.0**: 1 = zu jedem gültigen Schuss ein `raw`-Telegramm mit allen unkorrigierten Flanken und Parametern (siehe 4.5c). Wirkt sofort. Seit Rev 4.23.0 kommt `raw` während `CAL START` unabhängig von diesem Wert immer |
 | `DHT` | 0/1 | 0 | – | **seit Rev 4.15.0**: 1 = Schallgeschwindigkeit aus der Temperatur des DHT22 (siehe 7.2; seit Rev 4.20.0 ohne Luftfeuchte), Messung alle 30 s in Ruhephasen, erste Messung ca. 2,5 s nach dem Einschalten. 0 = Ersatztemperatur `TEMP`. Wirkt sofort |
 | `PAPERFEED` | 10.0-100.0 (mm) | 50.0 | – | Vorschubstrecke je Auslösung |
-| `PAPERSPEED` | 0.5-30.0 (mm/s) | 5.0 | – | Geschwindigkeit 1. Hälfte, danach Abbremsrampe |
+| `PAPERSPEED` | 0.5-30.0 (mm/s) | 20.0 | – | Geschwindigkeit 1. Hälfte, danach Abbremsrampe |
 | `PAPERAUTO` | 0\|1 | 1 | – | automatischen Vorschub überhaupt ausführen |
 | `PAPERTRIGGER` | `ANY`\|`PIEZO`\|`CLEAN` | `PIEZO` | – | wann automatisch vorgeschoben wird |
-| `PAPERDIR` | 0\|1 | 1 | – | Vorschub-Drehrichtung invertieren |
+| `PAPERDIR` | 0\|1 | 0 | – | Vorschub-Drehrichtung invertieren |
 | `PAPERJOGSPEED` | 1.0-100.0 (mm/s) | 75.0 | – | Geschwindigkeit manueller Dauerbetrieb (Kippschalter) |
-| `SERVOLP` | 0-180 (Grad) | 30 | – | **seit Rev 4.25.0**: Servo-Winkel der LP-Stellung des Scheibenwechslers. Steht der Wechsler gerade auf LP, fährt der Servo sofort nach (zum Einstellen) |
-| `SERVOLG` | 0-180 (Grad) | 150 | – | **seit Rev 4.25.0**: dto. LG-Stellung |
+| `SERVOLP` | 0-180 (Grad) | 45 | – | **seit Rev 4.25.0**: Servo-Winkel der LP-Stellung des Scheibenwechslers. Steht der Wechsler gerade auf LP, fährt der Servo sofort nach (zum Einstellen) |
+| `SERVOLG` | 0-180 (Grad) | 133 | – | **seit Rev 4.25.0**: dto. LG-Stellung |
 | `CALSHOTS` | 3-20 | 10 | – | Anzahl Kalibrier-Schüsse für `CAL START` |
 | `DIST0`..`DIST5` | -10000..10000 (0.001 mm) | 0 | – | **seit Rev 4.20.0** (ersetzt `OFS0..OFS5`): Entfernungskorrektur je Mikrofon entlang seiner Linie zum Scheibenmittelpunkt, positiv = weiter weg (normalerweise durch `CAL START` gesetzt). Nahe der Scheibenmitte entspricht 1 mm etwa 2,9 µs Laufzeit. `OFS<i>` antwortet mit `error` |
 | `MICEN0`..`MICEN5` | 0\|1 | 1 | – | Mikrofonkanal für Auswertung UND Kalibrierung berücksichtigen |
-| `STATIC` | 0\|1 | 0 | ✅ | statische IP an/aus |
-| `IP` | IPv4 | `""` | ✅ | statische IP-Adresse |
-| `GW` (auch `GATEWAY`) | IPv4 | `""` | ✅ | Gateway |
+| `STATIC` | 0\|1 | 1 | ✅ | statische IP an/aus |
+| `IP` | IPv4 | `192.168.9.21` | ✅ | statische IP-Adresse |
+| `GW` (auch `GATEWAY`) | IPv4 | `192.168.9.1` | ✅ | Gateway |
 | `SUBNET` | IPv4-Maske | `255.255.255.0` | ✅ | Subnetzmaske |
 | `DNS` | IPv4 oder leer | `""` (=Gateway) | ✅ | DNS-Server |
 
@@ -888,7 +898,7 @@ Konfiguration zu ändern.
 | `ACTION LIGHT=ON` | schaltet die Standbeleuchtung (GPIO22) sofort fest an, **pausiert** die automatische Verbindungsanzeige (3.8) komplett | `{"type":"ok","action":"light","state":"on"}` |
 | `ACTION LIGHT=OFF` | wie `ON`, aber fest aus | `{"type":"ok","action":"light","state":"off"}` |
 | `ACTION LIGHT=AUTO` | gibt die Kontrolle zurück an die automatische Verbindungsanzeige | `{"type":"ok","action":"light","state":"auto"}` |
-| `ACTION DISCIPLINE=LP` / `=LG` | **seit Rev 4.25.0**: Umschalten der Disziplin. Fährt den Scheibenwechsler in die LP- bzw. LG-Stellung (`SET SERVOLP`/`SERVOLG`) und setzt den Lochradius der Vorsatzscheibe `ZHOLE` passend (LP 29750, LG 15250) - der Host braucht dafür nur diesen einen Befehl, ein anschließendes `SET ZHOLE` überschreibt den Wert. Stellung und `ZHOLE` werden gespeichert, die Stellung wird nach einem Neustart wieder angefahren. Servo an GPIO2, 50 Hz, 500-2500 µs für 0-180°; steigender Winkel = gegen den Uhrzeigersinn, LP (nach rechts gedreht) hat daher den kleineren Winkel. Das Signal liegt dauerhaft an, der Servo hält die Stellung aktiv | `{"type":"ok","action":"discipline","state":"lp","servo_deg":30,"z_hole_um":29750}` |
+| `ACTION DISCIPLINE=LP` / `=LG` | **seit Rev 4.25.0**: Umschalten der Disziplin. Fährt den Scheibenwechsler in die LP- bzw. LG-Stellung (`SET SERVOLP`/`SERVOLG`) und setzt den Lochradius der Vorsatzscheibe `ZHOLE` passend (LP 29750, LG 15250) - der Host braucht dafür nur diesen einen Befehl, ein anschließendes `SET ZHOLE` überschreibt den Wert. Stellung und `ZHOLE` werden gespeichert, die Stellung wird nach einem Neustart wieder angefahren. Servo an GPIO2, 50 Hz, 500-2500 µs für 0-180°; steigender Winkel = gegen den Uhrzeigersinn, LP (nach rechts gedreht) hat daher den kleineren Winkel. Das Signal liegt dauerhaft an, der Servo hält die Stellung aktiv | `{"type":"ok","action":"discipline","state":"lp","servo_deg":45,"z_hole_um":29750}` |
 | `ACTION SERVO=<0-180>` | **seit Rev 4.25.0**: fährt einen beliebigen Winkel an, zum Ermitteln der Winkel für `SERVOLP`/`SERVOLG`. Wird nicht gespeichert, `discipline` steht danach auf `"manual"` | `{"type":"ok","action":"servo","servo_deg":90}` |
 | `ACTION TARGETCHANGE` | Scheibenwechsel/Papiervorschub (neue Scheibe, Probe → Wertung) um `PAPERFEED` mm: kein `shot`-Telegramm, kein Zähler-Inkrement, kein Abschluss-Telegramm (siehe 7.5). **Seit Rev 4.22.0:** bei `PAPERAUTO=0` kein Vorschub; läuft gerade ein Vorschub, wird der Scheibenwechsel vorgemerkt und direkt danach ausgeführt (höchstens einer, manuelles Einfädeln verwirft ihn) | `{"type":"ok","action":"targetchange","state":"started"}`, `..."state":"queued"}`, `..."state":"skipped","reason":"paperauto"}` oder (nur während des manuellen Einfädelns) `{"type":"error","msg":"paper feed busy"}` |
 

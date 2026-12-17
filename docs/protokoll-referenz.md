@@ -7,7 +7,7 @@ kann. Beschreibt den **Ist-Zustand**, keine geplanten Erweiterungen (dafür sieh
 `docs/remote-interaktion-konzept.md` im selben Repo).
 
 - Firmware-Datei: `src/schiessstand_firmware.ino`
-- Firmware-Version zum Zeitpunkt dieser Doku: **4.26.0**
+- Firmware-Version zum Zeitpunkt dieser Doku: **4.27.0**
 - Bei Abweichungen zwischen diesem Dokument und dem Quellcode gilt der
   Quellcode als maßgeblich.
 - Rev 4.9.0 hat die erste Umsetzungsstufe aus
@@ -143,6 +143,17 @@ kann. Beschreibt den **Ist-Zustand**, keine geplanten Erweiterungen (dafür sieh
   mit) und `ACTION SERVO=<0-180>` (5.5), `SET
   SERVOLP`/`SET SERVOLG` (5.2, Default 30°/150°). `status` trägt
   `discipline` und `servo_deg`, `config` `servo_lp_deg` und `servo_lg_deg`.
+
+- Rev 4.27.0: **Neue Werks-Defaults `BUFFER` 1 und `CAPTURE` `MCPWM`**.
+  `BUFFER` hängt ohne gespeicherten Wert nicht mehr von `ALGO` ab.
+  **Neu `SHOWSET`**: listet alle per `SET` gespeicherten Werte (alles andere
+  läuft mit dem Werks-Default). **Neu `RESET <NAME>`** bzw. `SET <NAME>=`
+  (leerer Wert): löscht den gespeicherten Wert, danach gilt wieder der
+  Werks-Default. Siehe 5.9.
+
+- Rev 4.26.1: **Board 1.0: Piezo und Frontplatte getauscht** - Piezo
+  (Stahlplatte) jetzt GPIO35, Frontplatte GPIO34, passend zur Beschriftung
+  auf der Platine (vorher vertauscht). Board 0.9 unverändert.
 
 - Rev 4.26.0: **Neue Werks-Defaults** (nur für frisch geflashte bzw. per
   `FACTORY` zurückgesetzte Geräte, gespeicherte Werte bleiben): `HOST`
@@ -420,7 +431,7 @@ Gesendet: auf `SHOW`-Befehl, und automatisch am Ende von `CAL START`
  "mic_dist_um":[0,0,0,0,0,0],"mic_enabled":[1,1,1,1,1,1],"cal_shots":10,
  "mic_layout":"angled","bullet_shift_pct":30,"bullet_shift_cap_mm":3.00,
  "cluster_corr":1,"cluster_iter":5,"lsq":0,"lsq_pellet_r_mm":2.25,
- "algo":"classic","buffer":0,"pellet_r_mm":2.25,"max_sigma_um":2000,"capture":"isr",
+ "algo":"classic","buffer":1,"pellet_r_mm":2.25,"max_sigma_um":2000,"capture":"isr",
  "walk_k":0.000,"walk_cal":0,"walk_max_us":150,
  "use_piezo":1,"piezo_req":1,"piezo_min_us":100,"piezo_max_us":1400,
  "test_cooldown_ms":3000,"offset_x_um":0,"offset_y_um":0,
@@ -801,11 +812,11 @@ Werte case-sensitiv.
 | `LSQ` | 0/1 | 0 | – | **seit Rev 4.12.0**: Endposition zusätzlich per Ausgleichsrechnung über alle ausgelösten Mics verfeinern (braucht ≥ 4 Mics, bei ≥ 5 Echo-Schutz durch probeweises Weglassen eines Mics). Bei Fehlschlag bleibt die Cluster-Position. Nur `ALGO=CLASSIC` |
 | `LSQPELLETR` | 0.0-5.0 (mm) | 2.25 | – | **seit Rev 4.12.0**: Lochrand-Radius für `LSQ` (0 = Punktquelle) - unabhängig von `PELLETR` (`ALGO=RIM`) |
 | `ALGO` | `CLASSIC`\|`RIM` | `CLASSIC` | – | **seit Rev 4.11.0**, seit Rev 4.21.0 **nur der Rechenweg**: `CLASSIC` = Dreier-Kombinationen + Cluster, `RIM` = gewichtete Ausgleichsrechnung mit Lochrand-Modell (siehe 4.5b/7.3b). Die Erfassung wählt `BUFFER`. Antwort `{"type":"ok","set":"algo","value":"RIM","buffer":1}` |
-| `BUFFER` | 0\|1 | 0 (ohne gespeicherten Wert: 1 bei `ALGO=RIM`) | – | **seit Rev 4.21.0**: Erfassung. `0` = Sammelfenster ab der ersten Mic-Flanke (Fenster `WINDOW`/`TDOA`, Sperrzeit `DEBOUNCE`/`REJECTLOCK`); `1` = Piezo ist der **einzige** Auslöser (`PIEZO=0` wird ignoriert, Antwort dann mit `warn`), die Mic-Flanken kommen rückwirkend aus dem Ringpuffer - Flanken aus Mündungsknall/Sperrzeit gehen nicht verloren. Siehe 7.3d |
+| `BUFFER` | 0\|1 | 1 (seit Rev 4.27.0, vorher 0 bzw. 1 bei `ALGO=RIM`) | – | **seit Rev 4.21.0**: Erfassung. `0` = Sammelfenster ab der ersten Mic-Flanke (Fenster `WINDOW`/`TDOA`, Sperrzeit `DEBOUNCE`/`REJECTLOCK`); `1` = Piezo ist der **einzige** Auslöser (`PIEZO=0` wird ignoriert, Antwort dann mit `warn`), die Mic-Flanken kommen rückwirkend aus dem Ringpuffer - Flanken aus Mündungsknall/Sperrzeit gehen nicht verloren. Siehe 7.3d |
 | `PELLETR` | 0.0-10.0 (mm) | 2.25 | – | Lochrand-Radius für `ALGO=RIM` (0=Punktquelle) |
 | `MAXSIGMA` | 0.0-50.0 (mm) | 2.0 | – | `clean`-Schwelle für `ALGO=RIM` (max. 1-Sigma-Unsicherheit) |
 | `PIEZO` | 0\|1 | 1 | – | Piezo als Trigger-Bestätigung nutzen |
-| `CAPTURE` | `ISR`\|`MCPWM` | `ISR` | ✅ | **seit Rev 4.13.0**: Zeitstempel der Luft-Mics. `ISR` = GPIO-Interrupt + CPU-Zykluszähler (bisher, Interrupt-Latenz-Jitter ~1-3 µs); `MCPWM` = Hardware-Capture (12,5 ns Auflösung, kein Interrupt-Jitter, GPIO23 muss unbeschaltet bleiben, siehe 7.1). Wirkt in beiden `ALGO`-Pfaden. Nach dem Umschalten `CAL RESET` + neue `CAL START`-Serie, da die alten `OFS`-Werte die ISR-Latenz mit einkalibriert haben. Aktiver Modus: `status.capture` |
+| `CAPTURE` | `ISR`\|`MCPWM` | `MCPWM` (seit Rev 4.27.0, vorher `ISR`) | ✅ | **seit Rev 4.13.0**: Zeitstempel der Luft-Mics. `ISR` = GPIO-Interrupt + CPU-Zykluszähler (bisher, Interrupt-Latenz-Jitter ~1-3 µs); `MCPWM` = Hardware-Capture (12,5 ns Auflösung, kein Interrupt-Jitter, GPIO23 muss unbeschaltet bleiben, siehe 7.1). Wirkt in beiden `ALGO`-Pfaden. Nach dem Umschalten `CAL RESET` + neue `CAL START`-Serie, da die alten `OFS`-Werte die ISR-Latenz mit einkalibriert haben. Aktiver Modus: `status.capture` |
 | `WALKK` | 0.0-1.0 | 0.0 | – | **seit Rev 4.14.0**: Amplituden-Korrektur über die Pulsbreite, siehe 7.1. Je Mic `t += WALKK·(w − w̄)` mit `w` = Pulsbreite (`air_w_ns`), `w̄` = Mittel der gültigen Breiten dieses Schusses. 0 = aus, 0.5 = Pulsmitte (für eine symmetrische Halbwelle amplitudenunabhängig). Wirkt sofort, aber **nur bei aktivem `CAPTURE=MCPWM`** (sonst `warn` in der `ok`-Antwort), in beiden `ALGO`-Pfaden |
 | `WALKCAL` | 0/1 | 0 | – | **seit Rev 4.14.0**: 1 = `CAL START` bestimmt `WALKK` zusammen mit den Offsets (Start beim aktuellen Wert) und speichert ihn |
 | `WALKMAX` | 5-500 (µs) | 150 | – | **seit Rev 4.14.0**: größte plausible Pulsbreite; längere gelten als ungültig (`null`), das Mic bleibt dann unkorrigiert |
@@ -1002,6 +1013,20 @@ senden (Empfangspuffer 2048 Byte).
 
 **Grenze:** Die App-Partition ist 1,25 MB groß (`max_size`).
 
+### 5.9 Gespeicherte Werte anzeigen und zurücksetzen (seit Rev 4.27.0)
+
+Jeder `SET`-Wert wird im NVS gespeichert. Was nie gesetzt wurde, läuft mit
+dem Werks-Default (Spalte „Default“ in 5.2).
+
+| Befehl | Wirkung | Antwort |
+|---|---|---|
+| `SHOWSET` (auch `SHOW SET`) | listet alle gespeicherten `SET`-Werte, je Wert eine Zeile, danach die Anzahl. `PASS`/`PSK` erscheinen als `"****"`, `ZCAL` nur mit den gespeicherten Zonen | `{"type":"setval","key":"PAPERSPEED","value":30.00}` … `{"type":"setvalues","count":5}` |
+| `RESET <NAME>` | löscht den gespeicherten Wert, danach gilt der Werks-Default. `<NAME>` wie bei `SET` (z. B. `PAPERSPEED`, `DIST3`, `MICEN0`, `GW`/`GATEWAY`); `RESET ZCAL` löscht alle Zonen-Sätze. Netzwerk-Werte laufen wie bei `SET` über das Sicherheitsnetz (`NET CONFIRM`) und brauchen einen Reboot, `CAPTURE` ebenfalls einen Reboot | `{"type":"ok","reset":"paperspeed","was_set":1}`, ggf. mit `"reboot_required":true`; unbekannter Name: `{"type":"error","msg":"reset: unknown key"}` |
+| `SET <NAME>=` (leerer Wert) | wie `RESET <NAME>`. `SET SSID=`, `SET PASS=` und `SET DNS=` wirken damit wie bisher (Default leer) | wie `RESET` |
+
+`RESET` ohne Namen setzt wie bisher nur Schusszähler und Sequenznummer
+zurück, `FACTORY` löscht alle gespeicherten Werte.
+
 ## 6. Persistenz (NVS)
 
 - Namespace `"schiessstd"` (`Preferences`-Library, ESP32-NVS-Flash).
@@ -1061,9 +1086,10 @@ Hardware-Bänken (GPIO 0-31 vs. 32-39) zu vermeiden, der bei Treffern nahe
 der Scheibenmitte einen positionsabhängigen, nicht kalibrierbaren
 Zeitstempel-Fehler an genau diesen beiden Kanälen verursachte.
 
-Zusätzlich ein optionales Piezo-Kontaktmikrofon (GPIO34, Stahlplatte) als
-Trigger-Bestätigung (`SET PIEZO`) - kein eigener Index in `air_ns`, sondern
-separate `piezo_ns`/`piezo_ok`-Felder. GPIO34 bleibt in der "zweiten Bank",
+Zusätzlich ein optionales Piezo-Kontaktmikrofon (Board 1.0: GPIO35 seit
+Rev 4.26.1, Board 0.9: GPIO34; Stahlplatte) als Trigger-Bestätigung (`SET
+PIEZO`) - kein eigener Index in `air_ns`, sondern separate
+`piezo_ns`/`piezo_ok`-Felder. Der Pin liegt in der "zweiten Bank",
 das ist unkritisch, da die Piezo-Verzögerung (`PIEZOMIN`..`PIEZOMAX`,
 ≥100µs) weit außerhalb des ns-Bereichs dieses Effekts liegt.
 

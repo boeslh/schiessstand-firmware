@@ -60,8 +60,8 @@
   #define BOARD_NAME          "1.0"
   //                          AIR0 AIR1 AIR2 AIR3 AIR4 AIR5
   #define BOARD_AIR_PINS      { 14,  25,  26,   4,  27,  13 }
-  #define PIEZO_PIN           34    // Stahlplatte (Koerperschall)
-  #define FRONT_PIN           35    // Frontplatte (Schuss neben die Scheibe)
+  #define PIEZO_PIN           35    // Stahlplatte (Koerperschall)
+  #define FRONT_PIN           34    // Frontplatte (Schuss neben die Scheibe)
   // Folgende Pins unveraendert aus Layout 0.9 uebernommen - beim neuen
   // Layout bitte gegenpruefen:
   #define MCPWM_SYNC_PIN      23    // unbeschaltet lassen!

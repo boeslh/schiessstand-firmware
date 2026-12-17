@@ -1,6 +1,24 @@
 /*
  * ============================================================================
  *  Elektronischer Schießstand – ESP32 Firmware
+ *  Rev 4.27.0 – Neue Werks-Defaults BUFFER=1 (Ringpuffer, Piezo als Ausloeser)
+ *              und CAPTURE=MCPWM (Hardware-Capture). BUFFER haengt ohne
+ *              gespeicherten Wert nicht mehr von ALGO ab.
+ *              NEU SHOWSET: listet alle per SET gespeicherten Werte (alles
+ *              andere laeuft mit dem Werks-Default), je Wert eine Zeile
+ *              {"type":"setval","key":"PAPERSPEED","value":30.00}, danach
+ *              {"type":"setvalues","count":n}. PASS/PSK werden maskiert.
+ *              NEU RESET <VARIABLE> und SET <VARIABLE>= (leerer Wert):
+ *              loescht den gespeicherten Wert, danach gilt wieder der
+ *              Werks-Default (Tabelle SET_KEYS, nvsResetKey()). Netzwerk-
+ *              Werte wie bei SET mit Sicherheitsnetz und Reboot.
+ *              SET SSID=/PASS=/DNS= wirken dadurch wie bisher (Default leer).
+ *  Rev 4.26.1 – Board 1.0: PIEZO_PIN und FRONT_PIN getauscht (Piezo/Stahlplatte
+ *              jetzt GPIO35, Frontplatte GPIO34, board_layout.h). Die alte
+ *              Zuordnung passte seit Board 1.0 nicht zur Beschriftung auf der
+ *              Platine. Board 0.9 unveraendert (Piezo GPIO34). Beide Pins
+ *              liegen in derselben Interrupt-Bank, das Timing aendert sich
+ *              nicht.
  *  Rev 4.26.0 – Neue Werks-Defaults (gelten nur fuer frisch geflashte bzw. per
  *              FACTORY zurueckgesetzte Geraete, gespeicherte NVS-Werte bleiben):
  *              HOST=192.168.9.2, PORT=9201, STATIC=1, IP=192.168.9.21,
@@ -135,7 +153,8 @@
  *                include/board_layout.h (Auswahl BOARD_LAYOUT dort oder per
  *                -DBOARD_LAYOUT=... in platformio.ini). Layout 0.9 = bisherige
  *                Belegung, Layout 1.0 (Default) = neue Platine:
- *                AIR0..AIR5 = GPIO 14/25/26/4/27/13, Piezo 34, Frontplatte 35.
+ *                AIR0..AIR5 = GPIO 14/25/26/4/27/13, Piezo 34, Frontplatte 35
+ *                (seit Rev 4.26.1 getauscht: Piezo 35, Frontplatte 34).
  *                Reihenfolge/Geometrie der Mics unveraendert.
  *              - NEU Frontplatte (FRONT_PIN): ein Ausloesen wird als gueltiger
  *                Schuss an der festen Position x=110 mm, y=-110 mm (rechts
@@ -1262,12 +1281,22 @@
 // Konstanten & Werks-Defaults (greifen nur bei leerem NVS)
 // ---------------------------------------------------------------------------
 
-#define FW_VERSION   "4.26.0"
+#define FW_VERSION   "4.27.0"
 
 // Rev 4.26.0: erwarteter Bereich fuer SET PORT - ausserhalb nur Warnhinweis
 #define PORT_WARN_MIN  9200
 #define PORT_WARN_MAX  9299
 #define PORT_OUT_OF_RANGE(p) ((p) < PORT_WARN_MIN || (p) > PORT_WARN_MAX)
+
+// Rev 4.27.0: Typen fuer die SET-Key-Tabelle (SHOWSET/RESET <NAME>, siehe
+// SET_KEYS weiter unten) - hier oben, da Arduino Funktionsprototypen vor
+// die erste Funktion setzt
+enum NvsType : uint8_t { NT_STR, NT_U8, NT_U16, NT_U32, NT_I32, NT_BOOL, NT_FLOAT,
+                         NT_TRANSPORT, NT_ALGO, NT_PTRIG, NT_CAPTURE };
+#define SK_NET     0x01   // Netzwerk-Wert: Sicherheitsnetz + Reboot noetig
+#define SK_REBOOT  0x02   // wirkt erst nach Reboot
+#define SK_SECRET  0x04   // Wert nie ausgeben
+struct SetKey { const char *name; const char *nvs; NvsType type; uint8_t flags; };
 #define SERIAL_BAUD  115200
 #define NVS_NS       "schiessstd"     // NVS-Namespace
 
@@ -1703,11 +1732,11 @@ static void loadConfig()
     cfg.algoMode   = prefs.getUChar("algo", ALGO_CLASSIC);
     // Rev 4.21.0: ohne gespeicherten Wert wie bisher aus ALGO ableiten (RIM
     // hatte immer die Ringpuffer-Erfassung) - Verhalten bleibt beim Update gleich
-    cfg.useBuffer  = prefs.isKey("buffer") ? prefs.getBool("buffer", false)
-                                           : (cfg.algoMode == ALGO_RIM);
+    // Rev 4.27.0: Default 1 (vorher aus ALGO abgeleitet)
+    cfg.useBuffer  = prefs.getBool("buffer", true);
     cfg.pelletRadiusMm = prefs.getFloat("pellet_r", 2.25f);
     cfg.maxSigmaMm = prefs.getFloat("max_sigma", 2.0f);
-    cfg.airMcpwm   = prefs.getBool("air_mcpwm", false);
+    cfg.airMcpwm   = prefs.getBool("air_mcpwm", true);    // Default MCPWM seit Rev 4.27.0
     cfg.walkK      = prefs.getFloat("walk_k", 0.0f);
     cfg.walkCal    = prefs.getBool("walk_cal", false);
     cfg.walkMaxUs  = prefs.getUInt("walk_max", 150);
@@ -5415,6 +5444,9 @@ static void sendHelp()
         "# Befehle und SET-Parameter (SET-Werte werden gespeichert, sofern nicht",
         "# anders angegeben). Antworten kommen als JSON-Zeilen.",
         "#",
+        "#   SHOWSET                  Alle per SET gespeicherten Werte (Rest = Default)",
+        "#   RESET <NAME>             Gespeicherten Wert loeschen -> Werks-Default,",
+        "#                            gleichwertig: SET <NAME>= (leerer Wert)",
         "# === Netzwerk / Verbindung ===",
         "#   SET SSID=<text>          WLAN-Name (leer = WLAN aus, Reboot noetig)",
         "#   SET PASS=<text>          WLAN-Passwort (Reboot noetig)",
@@ -5483,7 +5515,7 @@ static void sendHelp()
         "# - die Antwort(en) auf GENAU diesen Befehl tragen dann zusaetzlich \"corr\":<id>",
         "#",
         "# === Wertung: Erfassung und Ausloesung ===",
-        "#   SET BUFFER=<0|1>         Erfassung (Default 0): 0 = Sammelfenster ab der",
+        "#   SET BUFFER=<0|1>         Erfassung (Default 1): 0 = Sammelfenster ab der",
         "#                            ersten Mic-Flanke; 1 = Piezo ist der EINZIGE",
         "#                            Ausloeser (PIEZO=0 wird ignoriert), die Flanken",
         "#                            kommen rueckwirkend aus dem Ringpuffer - keine",
@@ -5504,7 +5536,7 @@ static void sendHelp()
         "#                            beruecksichtigen (Default 1/an) - 0 schliesst",
         "#                            den Kanal komplett aus (z.B. hardwareseitig",
         "#                            auffaellige Kanaele gezielt abschalten)",
-        "#   SET PIEZO=<0|1>          Piezo (Stahlplatte, GPIO34) als Trigger-",
+        "#   SET PIEZO=<0|1>          Piezo (Stahlplatte, PIEZO_PIN) als Trigger-",
         "#                            Bestaetigung nutzen (Default 1/an)",
         "#   SET PIEZOREQ=<0|1>       1 (Default): bei SET PIEZO=1 wird ein Schuss",
         "#                            ohne Piezo bzw. mit Piezo ausserhalb PIEZOMIN..",
@@ -5515,7 +5547,7 @@ static void sendHelp()
         "#   SET PIEZOMAX=<0-5000>    Max. erwartete Piezo-Verzoegerung in us",
         "#                            nach erstem Luft-Ereignis (Default 1400) -",
         "#                            Ausreisser-Obergrenze",
-        "#   SET CAPTURE=<ISR|MCPWM>  Zeitstempel der Luft-Mics: ISR (Default, bisher) oder",
+        "#   SET CAPTURE=<ISR|MCPWM>  Zeitstempel der Luft-Mics: ISR oder (Default)",
         "#                            MCPWM-Hardware-Capture (12,5ns, ohne Interrupt-",
         "#                            Jitter, GPIO23 muss frei bleiben). Reboot noetig,",
         "#                            danach CAL RESET + CAL START. STATUS \"capture\"",
@@ -5685,6 +5717,218 @@ static void sendHelp()
 
 // SET-Werte sind case-SENSITIV (SSID/Passwort!), deshalb wird hier nur das
 // Schluesselwort normalisiert, nicht der Wert.
+// ---------------------------------------------------------------------------
+// Rev 4.27.0: Tabelle SET-Name -> NVS-Key fuer SHOWSET und RESET <VARIABLE>
+// bzw. SET <VARIABLE>= (leerer Wert). Neue SET-Parameter hier mit eintragen.
+// DIST<i>/MICEN<i> und ZCAL werden gesondert behandelt.
+// ---------------------------------------------------------------------------
+// (Typen NvsType/SetKey/SK_* oben bei den Konstanten, wegen der
+// Arduino-Prototypen)
+static const SetKey SET_KEYS[] = {
+    { "SSID",          "ssid",        NT_STR,       SK_NET },
+    { "PASS",          "pass",        NT_STR,       SK_NET | SK_SECRET },
+    { "HOST",          "host",        NT_STR,       SK_NET },
+    { "PORT",          "port",        NT_U16,       SK_NET },
+    { "TRANSPORTMODE", "transport",   NT_TRANSPORT, SK_NET },
+    { "LINKBAUD",      "link_baud",   NT_U32,       SK_NET },
+    { "STATIC",        "static_ip",   NT_BOOL,      SK_NET },
+    { "IP",            "ip",          NT_STR,       SK_NET },
+    { "GW",            "gateway",     NT_STR,       SK_NET },
+    { "SUBNET",        "subnet",      NT_STR,       SK_NET },
+    { "DNS",           "dns",         NT_STR,       SK_NET },
+    { "PSK",           "psk",         NT_STR,       SK_SECRET },
+    { "LINKAUTH",      "link_auth",   NT_BOOL,      0 },
+    { "LANE",          "lane",        NT_U16,       0 },
+    { "DEBOUNCE",      "debounce",    NT_U32,       0 },
+    { "REJECTLOCK",    "reject_lock", NT_U32,       0 },
+    { "SENDREJECT",    "send_reject", NT_BOOL,      0 },
+    { "DEBUG",         "debug",       NT_U8,        0 },
+    { "WINDOW",        "window",      NT_U32,       0 },
+    { "OUTLIER",       "outlier",     NT_U32,       0 },
+    { "RADIUS",        "cluster_r",   NT_U32,       0 },
+    { "MINCLUSTER",    "min_clust",   NT_U8,        0 },
+    { "MAXPRECISION",  "max_prec",    NT_U32,       0 },
+    { "MINMICS",       "min_mics",    NT_U8,        0 },
+    { "TDOA",          "tdoa_us",     NT_U32,       0 },
+    { "BSHIFTPCT",     "bshift_pct",  NT_U8,        0 },
+    { "BSHIFTCAP",     "bshift_cap",  NT_FLOAT,     0 },
+    { "CLUSTERCORR",   "clu_corr",    NT_BOOL,      0 },
+    { "CLUSTERITER",   "clu_iter",    NT_U8,        0 },
+    { "LSQ",           "lsq",         NT_BOOL,      0 },
+    { "LSQPELLETR",    "lsq_pr",      NT_FLOAT,     0 },
+    { "ALGO",          "algo",        NT_ALGO,      0 },
+    { "BUFFER",        "buffer",      NT_BOOL,      0 },
+    { "PELLETR",       "pellet_r",    NT_FLOAT,     0 },
+    { "MAXSIGMA",      "max_sigma",   NT_FLOAT,     0 },
+    { "CAPTURE",       "air_mcpwm",   NT_CAPTURE,   SK_REBOOT },
+    { "WALKK",         "walk_k",      NT_FLOAT,     0 },
+    { "WALKCAL",       "walk_cal",    NT_BOOL,      0 },
+    { "WALKMAX",       "walk_max",    NT_U32,       0 },
+    { "PIEZO",         "use_piezo",   NT_BOOL,      0 },
+    { "PIEZOREQ",      "piezo_req",   NT_BOOL,      0 },
+    { "PIEZOMIN",      "piezo_min",   NT_U32,       0 },
+    { "PIEZOMAX",      "piezo_max",   NT_U32,       0 },
+    { "TESTCOOLDOWN",  "test_cd_ms",  NT_U32,       0 },
+    { "OFFSETX",       "ofs_x_um",    NT_I32,       0 },
+    { "OFFSETY",       "ofs_y_um",    NT_I32,       0 },
+    { "TEMP",          "temp_fb",     NT_FLOAT,     0 },
+    { "DHT",           "dht_en",      NT_BOOL,      0 },
+    { "RAWLOG",        "raw_log",     NT_BOOL,      0 },
+    { "ZONES",         "z_on",        NT_BOOL,      0 },
+    { "ZHOLE",         "z_hole",      NT_U32,       0 },
+    { "ZBAND",         "z_band",      NT_U32,       0 },
+    { "ZBLEND",        "z_blend",     NT_U32,       0 },
+    { "CALSHOTS",      "cal_n",       NT_U8,        0 },
+    { "PAPERFEED",     "paper_mm",    NT_FLOAT,     0 },
+    { "PAPERSPEED",    "paper_mmps",  NT_FLOAT,     0 },
+    { "PAPERAUTO",     "paper_auto",  NT_BOOL,      0 },
+    { "PAPERTRIGGER",  "paper_trig",  NT_PTRIG,     0 },
+    { "PAPERDIR",      "paper_dir",   NT_BOOL,      0 },
+    { "PAPERJOGSPEED", "paper_jog",   NT_FLOAT,     0 },
+    { "SERVOLP",       "servo_lp",    NT_U8,        0 },
+    { "SERVOLG",       "servo_lg",    NT_U8,        0 },
+};
+#define SET_KEY_COUNT (sizeof(SET_KEYS) / sizeof(SET_KEYS[0]))
+
+// SET-Name -> Tabelleneintrag. DIST<i>/MICEN<i> ueber einen Eintrag im
+// Puffer tmp (nvs zeigt auf nvsBuf). GATEWAY ist Alias fuer GW.
+static const SetKey *findSetKey(String name, SetKey &tmp, char *nvsBuf, size_t nvsLen)
+{
+    name.trim(); name.toUpperCase();
+    if (name == "GATEWAY") name = "GW";
+    for (size_t i = 0; i < SET_KEY_COUNT; i++) {
+        if (name == SET_KEYS[i].name) return &SET_KEYS[i];
+    }
+    if (name.length() == 5 && name.startsWith("DIST") && isDigit(name[4]) && name[4] - '0' < NUM_AIR) {
+        snprintf(nvsBuf, nvsLen, "dist%c", name[4]);
+        tmp = { "DIST", nvsBuf, NT_I32, 0 };
+        return &tmp;
+    }
+    if (name.length() == 6 && name.startsWith("MICEN") && isDigit(name[5]) && name[5] - '0' < NUM_AIR) {
+        snprintf(nvsBuf, nvsLen, "mic_en%c", name[5]);
+        tmp = { "MICEN", nvsBuf, NT_BOOL, 0 };
+        return &tmp;
+    }
+    return nullptr;
+}
+
+// Gespeicherten Wert als JSON-Wert in out schreiben (prefs muss offen sein)
+static void formatNvsValue(const SetKey &k, char *out, size_t len)
+{
+    if (k.flags & SK_SECRET) { snprintf(out, len, "\"****\""); return; }
+    switch (k.type) {
+    case NT_STR: {
+        String v = prefs.getString(k.nvs, "");
+        size_t o = 0;
+        out[o++] = '"';
+        for (size_t i = 0; i < v.length() && o + 3 < len; i++) {
+            char c = v[i];
+            if (c == '"' || c == '\\') out[o++] = '\\';
+            out[o++] = ((uint8_t)c < 0x20) ? '?' : c;
+        }
+        out[o++] = '"'; out[o] = '\0';
+        break;
+    }
+    case NT_U8:    snprintf(out, len, "%u", (unsigned)prefs.getUChar(k.nvs, 0)); break;
+    case NT_U16:   snprintf(out, len, "%u", (unsigned)prefs.getUShort(k.nvs, 0)); break;
+    case NT_U32:   snprintf(out, len, "%lu", (unsigned long)prefs.getUInt(k.nvs, 0)); break;
+    case NT_I32:   snprintf(out, len, "%ld", (long)prefs.getInt(k.nvs, 0)); break;
+    case NT_BOOL:  snprintf(out, len, "%d", prefs.getBool(k.nvs, false) ? 1 : 0); break;
+    case NT_FLOAT: snprintf(out, len, "%.2f", prefs.getFloat(k.nvs, 0.0f)); break;
+    case NT_TRANSPORT: {
+        uint8_t v = prefs.getUChar(k.nvs, 0);
+        snprintf(out, len, "\"%s\"", v == TRANSPORT_HYBRID ? "HYBRID" : v == TRANSPORT_SERIAL ? "SERIAL" : "WLAN");
+        break;
+    }
+    case NT_ALGO:
+        snprintf(out, len, "\"%s\"", prefs.getUChar(k.nvs, 0) == ALGO_RIM ? "RIM" : "CLASSIC");
+        break;
+    case NT_PTRIG: {
+        uint8_t v = prefs.getUChar(k.nvs, 0);
+        snprintf(out, len, "\"%s\"", v == PAPER_TRIG_ANY ? "ANY" : v == PAPER_TRIG_CLEAN ? "CLEAN" : "PIEZO");
+        break;
+    }
+    case NT_CAPTURE:
+        snprintf(out, len, "\"%s\"", prefs.getBool(k.nvs, false) ? "MCPWM" : "ISR");
+        break;
+    }
+}
+
+// SHOWSET: alle per SET gespeicherten Werte, je Wert eine Zeile
+static void sendShowSet()
+{
+    char val[128];
+    char nvsBuf[8];
+    int n = 0;
+    prefs.begin(NVS_NS, true);
+    auto emitOne = [&](const char *name, const SetKey &k) {
+        if (!prefs.isKey(k.nvs)) return;
+        formatNvsValue(k, val, sizeof(val));
+        emitf("{\"type\":\"setval\",\"key\":\"%s\",\"value\":%s}\n", name, val);
+        n++;
+    };
+    for (size_t i = 0; i < SET_KEY_COUNT; i++) emitOne(SET_KEYS[i].name, SET_KEYS[i]);
+    for (int i = 0; i < NUM_AIR; i++) {
+        char nm[8]; SetKey tmp;
+        snprintf(nm, sizeof(nm), "DIST%d", i);
+        emitOne(nm, *findSetKey(nm, tmp, nvsBuf, sizeof(nvsBuf)));
+    }
+    for (int i = 0; i < NUM_AIR; i++) {
+        char nm[8]; SetKey tmp;
+        snprintf(nm, sizeof(nm), "MICEN%d", i);
+        emitOne(nm, *findSetKey(nm, tmp, nvsBuf, sizeof(nvsBuf)));
+    }
+    // Zonen-Saetze (SET ZCAL): nur welche Zonen gespeichert sind
+    char zl[8]; size_t zo = 0;
+    for (int z = 0; z < ZONE_COUNT; z++) {
+        char key[8];
+        snprintf(key, sizeof(key), "z_set%d", z);
+        if (prefs.isKey(key)) { if (zo) zl[zo++] = ','; zl[zo++] = ZONE_NAMES[z]; }
+    }
+    zl[zo] = '\0';
+    prefs.end();
+    if (zo) { emitf("{\"type\":\"setval\",\"key\":\"ZCAL\",\"value\":\"%s\"}\n", zl); n++; }
+    emitf("{\"type\":\"setvalues\",\"count\":%d}\n", n);
+}
+
+// RESET <VARIABLE> bzw. SET <VARIABLE>=: gespeicherten Wert loeschen, danach
+// gilt der Werks-Default. Rueckgabe false = unbekannter Name.
+static bool nvsResetKey(const String &nameIn)
+{
+    String name = nameIn; name.trim(); name.toUpperCase();
+    if (name == "ZCAL") {
+        prefs.begin(NVS_NS, false);
+        for (int z = 0; z < ZONE_COUNT; z++) {
+            char key[8];
+            snprintf(key, sizeof(key), "z_set%d", z);
+            if (prefs.isKey(key)) prefs.remove(key);
+        }
+        prefs.end();
+        loadConfig();
+        emitLine("{\"type\":\"ok\",\"reset\":\"zcal\"}\n");
+        return true;
+    }
+    SetKey tmp; char nvsBuf[8];
+    const SetKey *k = findSetKey(name, tmp, nvsBuf, sizeof(nvsBuf));
+    if (!k) return false;
+    if (k->flags & SK_NET) armNetWatchdogIfNeeded();   // vor dem Loeschen (Snapshot)
+    prefs.begin(NVS_NS, false);
+    const bool had = prefs.isKey(k->nvs);
+    if (had) prefs.remove(k->nvs);
+    prefs.end();
+    // Werks-Defaults neu laden und abgeleitete Werte nachziehen
+    loadConfig();
+    applyMicGeometryCfg();
+    applySoundSpeed();
+    if ((name == "SERVOLP" && discipline == DISC_LP) || (name == "SERVOLG" && discipline == DISC_LG)) {
+        setDiscipline(discipline, false);
+    }
+    String lower = name; lower.toLowerCase();
+    emitf("{\"type\":\"ok\",\"reset\":\"%s\",\"was_set\":%d%s}\n", lower.c_str(), had ? 1 : 0,
+          (k->flags & (SK_NET | SK_REBOOT)) ? ",\"reboot_required\":true" : "");
+    return true;
+}
+
 static bool handleSet(const String &raw)
 {
     int eq = raw.indexOf('=');
@@ -5693,6 +5937,9 @@ static bool handleSet(const String &raw)
     String val = raw.substring(eq + 1);
     key.trim(); key.toUpperCase();
     val.trim();
+
+    // Rev 4.27.0: leerer Wert = gespeicherten Wert loeschen (Werks-Default)
+    if (val.length() == 0 && nvsResetKey(key)) return true;
 
     if (key == "SSID") {
         armNetWatchdogIfNeeded();
@@ -7034,6 +7281,13 @@ static void handleCommand(const String &rawCmd, bool viaTcp)
         prefs.clear();
         prefs.end();
         emitLine("{\"type\":\"ok\",\"cmd\":\"factory\",\"reboot_required\":true}\n");
+        return;
+    }
+    if (upper == "SHOWSET" || upper == "SHOW SET") { sendShowSet(); return; }
+    if (upper.startsWith("RESET ")) {
+        if (!nvsResetKey(upper.substring(6))) {
+            emitLine("{\"type\":\"error\",\"msg\":\"reset: unknown key\"}\n");
+        }
         return;
     }
     if (upper == "RESET") {

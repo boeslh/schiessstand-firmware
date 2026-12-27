@@ -1,10 +1,13 @@
 /*
  * ============================================================================
  *  Elektronischer Schießstand – ESP32 Firmware
+ *  Rev 4.29.1 – Laenge des LG-Vorschubs per SET LGFEED=<0.0-50.0> mm einstellbar
+ *              (Default 5.0, 0 = kein Vorschub, NVS "lg_feed"), config
+ *              traegt "lg_feed_mm".
  *  Rev 4.29.0 – Nach dem Umschalten des Scheibenwechslers auf LG (ACTION
  *              DISCIPLINE=LG, nur bei einem echten Wechsel) folgt nach
  *              DISC_LG_FEED_DELAY_MS (2 s, Wechsler dann sicher in Position)
- *              ein Vorschub von DISC_LG_FEED_MM (5 mm). Nur bei PAPERAUTO=1.
+ *              ein Vorschub von 5 mm (seit 4.29.1 SET LGFEED). Nur bei PAPERAUTO=1.
  *              Ein ACTION TARGETCHANGE in dieser Zeit wird vorgemerkt und
  *              laeuft erst nach dem 5-mm-Vorschub. Zurueck auf LP oder
  *              manuelles Einfaedeln verwirft den ausstehenden Vorschub.
@@ -1296,12 +1299,16 @@
 // Konstanten & Werks-Defaults (greifen nur bei leerem NVS)
 // ---------------------------------------------------------------------------
 
-#define FW_VERSION   "4.29.0"
+#define FW_VERSION   "4.29.1"
 
 // Rev 4.26.0: erwarteter Bereich fuer SET PORT - ausserhalb nur Warnhinweis
 #define PORT_WARN_MIN  9200
 #define PORT_WARN_MAX  9299
 #define PORT_OUT_OF_RANGE(p) ((p) < PORT_WARN_MIN || (p) > PORT_WARN_MAX)
+
+// Rev 4.29.1: Vorschub nach dem Umschalten auf LG (SET LGFEED, ACTION DISCIPLINE)
+#define DISC_LG_FEED_MM_DEFAULT  5.0f
+#define DISC_LG_FEED_MM_MAX      50.0f
 
 // Rev 4.27.0: Typen fuer die SET-Key-Tabelle (SHOWSET/RESET <NAME>, siehe
 // SET_KEYS weiter unten) - hier oben, da Arduino Funktionsprototypen vor
@@ -1606,6 +1613,9 @@ struct DeviceConfig {
     bool     walkCal;       // CAL START bestimmt walkK mit (SET WALKCAL, Default 0)
     uint32_t walkMaxUs;     // Groesste plausible Pulsbreite in us (SET WALKMAX,
                             // Default 150) - siehe edgeWidthNs()
+    float    lgFeedMm;      // Vorschub nach dem Umschalten auf LG in mm
+                            // (SET LGFEED, 0.0-50.0, Default 5.0, 0 = aus)
+                            // - Rev 4.29.1
     bool     frontEnabled;  // Frontplatten-Sensor (FRONT_PIN) auswerten?
                             // (SET FRONT, Default 0/aus) - Rev 4.28.0
     bool     usePiezo;      // Piezo (Stahlplatte, PIEZO_PIN) als Trigger-
@@ -1759,6 +1769,7 @@ static void loadConfig()
     cfg.walkMaxUs  = prefs.getUInt("walk_max", 150);
     cfg.usePiezo   = prefs.getBool("use_piezo", true);
     cfg.frontEnabled = prefs.getBool("front_en", false);   // Rev 4.28.0
+    cfg.lgFeedMm   = prefs.getFloat("lg_feed", DISC_LG_FEED_MM_DEFAULT);   // Rev 4.29.1
     cfg.piezoRequired = prefs.getBool("piezo_req", true);
     cfg.piezoMinUs = prefs.getUInt("piezo_min", 100);
     cfg.piezoMaxUs = prefs.getUInt("piezo_max", 1400);
@@ -3079,7 +3090,7 @@ static void sendShowConfig()
           "\"paper_feed_mm\":%.2f,\"paper_speed_mmps\":%.2f,\"paper_auto\":%d,"
           "\"paper_trigger\":\"%s\",\"paper_dir_invert\":%d,"
           "\"paper_jog_speed_mmps\":%.2f,\"servo_lp_deg\":%u,\"servo_lg_deg\":%u,"
-          "\"front\":%d}\n",
+          "\"front\":%d,\"lg_feed_mm\":%.2f}\n",
           deviceMac, cfg.lane,
           cfg.debounceMs, cfg.rejectLockoutMs, cfg.sendRejects ? 1 : 0,
           cfg.windowMs, cfg.debug,
@@ -3105,7 +3116,7 @@ static void sendShowConfig()
               : (cfg.paperTrigger == PAPER_TRIG_CLEAN ? "clean" : "piezo"),
           cfg.paperDirInvert ? 1 : 0,
           cfg.paperJogSpeedMmS, (unsigned)cfg.servoLpDeg, (unsigned)cfg.servoLgDeg,
-          cfg.frontEnabled ? 1 : 0);
+          cfg.frontEnabled ? 1 : 0, cfg.lgFeedMm);
     (void)n;
     emitLine(line);
 }
@@ -3291,7 +3302,6 @@ static inline void paperStepRise(uint32_t periodUs)
 // - wird ignoriert, wenn bereits ein Vorschub laeuft oder gerade manuell per
 // Schalter eingefaedelt wird (kein Ueberlagern zweier Bewegungen).
 // Rev 4.29.0: Vorschub nach dem Umschalten auf LG (siehe ACTION DISCIPLINE)
-#define DISC_LG_FEED_MM        5.0f
 #define DISC_LG_FEED_DELAY_MS  2000
 static bool     discFeedPending = false;   // Vorschub nach LG-Wechsel steht aus
 static uint32_t discFeedDueMs   = 0;       // millis(), ab wann er laufen darf
@@ -3397,7 +3407,7 @@ static void servicePaperStepper()
     if (discFeedPending && paperMode == PAPER_IDLE
         && (int32_t)(millis() - discFeedDueMs) >= 0) {
         discFeedPending = false;
-        if (cfg.paperAuto) startPaperFeedMm(DISC_LG_FEED_MM);
+        if (cfg.paperAuto && cfg.lgFeedMm > 0.0f) startPaperFeedMm(cfg.lgFeedMm);
     }
 
     // Vorgemerkter Scheibenwechsel (ACTION TARGETCHANGE): starten, sobald der
@@ -5721,6 +5731,8 @@ static void sendHelp()
         "# === Scheibenwechsler LP/LG (Servo) ===",
         "#   SET SERVOLP=<0-180>      Servo-Winkel der LP-Stellung (Default 45)",
         "#   SET SERVOLG=<0-180>      Servo-Winkel der LG-Stellung (Default 133)",
+        "#   SET LGFEED=<0.0-50.0>    Vorschub in mm 2 s nach dem Umschalten auf LG",
+        "#                            (Default 5.0, 0 = kein Vorschub)",
         "#                            ist die Stellung aktiv, faehrt der Servo sofort nach",
         "#   ACTION DISCIPLINE=LP|LG  faehrt die Stellung an (wird gespeichert und nach",
         "#                            dem Neustart wieder angefahren) und setzt ZHOLE",
@@ -5853,6 +5865,7 @@ static const SetKey SET_KEYS[] = {
     { "PAPERJOGSPEED", "paper_jog",   NT_FLOAT,     0 },
     { "SERVOLP",       "servo_lp",    NT_U8,        0 },
     { "SERVOLG",       "servo_lg",    NT_U8,        0 },
+    { "LGFEED",        "lg_feed",     NT_FLOAT,     0 },
 };
 #define SET_KEY_COUNT (sizeof(SET_KEYS) / sizeof(SET_KEYS[0]))
 
@@ -6470,6 +6483,16 @@ static bool handleSet(const String &raw)
         cfg.paperSpeedMmS = v;
         saveVal<float>("paper_mmps", cfg.paperSpeedMmS);
         emitf("{\"type\":\"ok\",\"set\":\"paperspeed\",\"value\":%.2f}\n", cfg.paperSpeedMmS);
+    } else if (key == "LGFEED") {
+        // Rev 4.29.1: Vorschub nach dem Umschalten auf LG, 0 = aus
+        float v = val.toFloat();
+        if (v < 0.0f || v > DISC_LG_FEED_MM_MAX) {
+            emitf("{\"type\":\"error\",\"msg\":\"lgfeed 0.0-%.1f\"}\n", DISC_LG_FEED_MM_MAX);
+            return true;
+        }
+        cfg.lgFeedMm = v;
+        saveVal<float>("lg_feed", cfg.lgFeedMm);
+        emitf("{\"type\":\"ok\",\"set\":\"lgfeed\",\"value\":%.2f}\n", cfg.lgFeedMm);
     } else if (key == "SERVOLP" || key == "SERVOLG") {
         // Scheibenwechsler (Rev 4.25.0): Winkel der LP-/LG-Stellung. Ist die
         // Stellung gerade aktiv, faehrt der Servo sofort nach (zum Einstellen).
@@ -6645,9 +6668,9 @@ static void handleActionCommand(const String &upperRest)
         else if (v == "LG") setDiscipline(DISC_LG, true);
         else { emitLine("{\"type\":\"error\",\"msg\":\"action discipline lp|lg\"}\n"); return; }
         // Rev 4.29.0: nach einem echten Wechsel auf LG verzoegerter Vorschub
-        // (siehe DISC_LG_FEED_*), zurueck auf LP verwirft ihn
+        // (SET LGFEED, DISC_LG_FEED_DELAY_MS), zurueck auf LP verwirft ihn
         bool feedPlanned = false;
-        if (discipline == DISC_LG && prevDisc != DISC_LG && cfg.paperAuto) {
+        if (discipline == DISC_LG && prevDisc != DISC_LG && cfg.paperAuto && cfg.lgFeedMm > 0.0f) {
             discFeedPending = true;
             discFeedDueMs   = millis() + DISC_LG_FEED_DELAY_MS;
             feedPlanned     = true;
@@ -6661,7 +6684,7 @@ static void handleActionCommand(const String &upperRest)
         char feedBuf[48] = "";
         if (feedPlanned) {
             snprintf(feedBuf, sizeof(feedBuf), ",\"feed_mm\":%.1f,\"feed_delay_ms\":%d",
-                     DISC_LG_FEED_MM, DISC_LG_FEED_DELAY_MS);
+                     cfg.lgFeedMm, DISC_LG_FEED_DELAY_MS);
         }
         emitf("{\"type\":\"ok\",\"action\":\"discipline\",\"state\":\"%s\",\"servo_deg\":%u,"
               "\"z_hole_um\":%lu%s}\n",

@@ -1,6 +1,21 @@
 /*
  * ============================================================================
  *  Elektronischer Schießstand – ESP32 Firmware
+ *  Rev 4.29.0 – Nach dem Umschalten des Scheibenwechslers auf LG (ACTION
+ *              DISCIPLINE=LG, nur bei einem echten Wechsel) folgt nach
+ *              DISC_LG_FEED_DELAY_MS (2 s, Wechsler dann sicher in Position)
+ *              ein Vorschub von DISC_LG_FEED_MM (5 mm). Nur bei PAPERAUTO=1.
+ *              Ein ACTION TARGETCHANGE in dieser Zeit wird vorgemerkt und
+ *              laeuft erst nach dem 5-mm-Vorschub. Zurueck auf LP oder
+ *              manuelles Einfaedeln verwirft den ausstehenden Vorschub.
+ *  Rev 4.28.0 – Frontplatten-Sensor abschaltbar: SET FRONT=0|1 (Default 0 = aus,
+ *              NVS "front_en"). Ohne angeschlossenen Sensor loeste der offene
+ *              Eingang Fehlausloesungen aus. Bei FRONT=0 haengt kein
+ *              Interrupt am FRONT_PIN (applyFrontCfg()), wirkt sofort.
+ *              config traegt "front".
+ *  Rev 4.27.1 – Neuer Werks-Default DHT=1 (Schallgeschwindigkeit aus dem DHT22).
+ *              Ohne angeschlossenen Sensor gilt wie bisher nach 5 min ohne
+ *              gueltige Messung die Ersatztemperatur SET TEMP.
  *  Rev 4.27.0 – Neue Werks-Defaults BUFFER=1 (Ringpuffer, Piezo als Ausloeser)
  *              und CAPTURE=MCPWM (Hardware-Capture). BUFFER haengt ohne
  *              gespeicherten Wert nicht mehr von ALGO ab.
@@ -1281,7 +1296,7 @@
 // Konstanten & Werks-Defaults (greifen nur bei leerem NVS)
 // ---------------------------------------------------------------------------
 
-#define FW_VERSION   "4.27.0"
+#define FW_VERSION   "4.29.0"
 
 // Rev 4.26.0: erwarteter Bereich fuer SET PORT - ausserhalb nur Warnhinweis
 #define PORT_WARN_MIN  9200
@@ -1591,6 +1606,8 @@ struct DeviceConfig {
     bool     walkCal;       // CAL START bestimmt walkK mit (SET WALKCAL, Default 0)
     uint32_t walkMaxUs;     // Groesste plausible Pulsbreite in us (SET WALKMAX,
                             // Default 150) - siehe edgeWidthNs()
+    bool     frontEnabled;  // Frontplatten-Sensor (FRONT_PIN) auswerten?
+                            // (SET FRONT, Default 0/aus) - Rev 4.28.0
     bool     usePiezo;      // Piezo (Stahlplatte, PIEZO_PIN) als Trigger-
                             // Bestaetigung nutzen? (SET PIEZO, Default 1/an)
     bool     piezoRequired; // Bei SET PIEZO=1: Schuss ohne gueltige Piezo-
@@ -1741,6 +1758,7 @@ static void loadConfig()
     cfg.walkCal    = prefs.getBool("walk_cal", false);
     cfg.walkMaxUs  = prefs.getUInt("walk_max", 150);
     cfg.usePiezo   = prefs.getBool("use_piezo", true);
+    cfg.frontEnabled = prefs.getBool("front_en", false);   // Rev 4.28.0
     cfg.piezoRequired = prefs.getBool("piezo_req", true);
     cfg.piezoMinUs = prefs.getUInt("piezo_min", 100);
     cfg.piezoMaxUs = prefs.getUInt("piezo_max", 1400);
@@ -1748,7 +1766,7 @@ static void loadConfig()
     cfg.offsetXUm = prefs.getInt("ofs_x_um", 0);
     cfg.offsetYUm = prefs.getInt("ofs_y_um", 0);
     cfg.tempFallbackC = prefs.getFloat("temp_fb", 20.0f);
-    cfg.useDht = prefs.getBool("dht_en", false);
+    cfg.useDht = prefs.getBool("dht_en", true);    // Default 1 seit Rev 4.27.1
     cfg.rawLog = prefs.getBool("raw_log", false);
     cfg.zonesOn  = prefs.getBool("z_on", false);
     cfg.zHoleUm  = prefs.getUInt("z_hole", 0);
@@ -2564,6 +2582,28 @@ void IRAM_ATTR frontISR()
     lockoutUntil = nowUs + (uint64_t)cfg.debounceMs * 1000ULL;
 }
 
+// Rev 4.28.0: Interrupt der Frontplatte je nach SET FRONT an-/abhaengen.
+// Ohne Sensor floatet der Eingang (GPIO34-39 ohne Pull-up) und loest
+// Fehltreffer aus - daher Default aus.
+static bool frontAttached = false;
+static void applyFrontCfg()
+{
+    if (FRONT_PIN < 0) return;
+    const bool want = cfg.frontEnabled;
+    if (want == frontAttached) return;
+    if (want) {
+        const bool noPullup = FRONT_PIN >= 34 && FRONT_PIN <= 39;
+        pinMode(FRONT_PIN, noPullup ? INPUT : INPUT_PULLUP);
+        attachInterrupt(digitalPinToInterrupt(FRONT_PIN), frontISR, RISING);
+    } else {
+        detachInterrupt(digitalPinToInterrupt(FRONT_PIN));
+        noInterrupts();
+        frontPending = false;
+        interrupts();
+    }
+    frontAttached = want;
+}
+
 static void resetShotState()
 {
     noInterrupts();
@@ -3038,7 +3078,8 @@ static void sendShowConfig()
           "\"zones\":%d,\"z_hole_um\":%lu,"
           "\"paper_feed_mm\":%.2f,\"paper_speed_mmps\":%.2f,\"paper_auto\":%d,"
           "\"paper_trigger\":\"%s\",\"paper_dir_invert\":%d,"
-          "\"paper_jog_speed_mmps\":%.2f,\"servo_lp_deg\":%u,\"servo_lg_deg\":%u}\n",
+          "\"paper_jog_speed_mmps\":%.2f,\"servo_lp_deg\":%u,\"servo_lg_deg\":%u,"
+          "\"front\":%d}\n",
           deviceMac, cfg.lane,
           cfg.debounceMs, cfg.rejectLockoutMs, cfg.sendRejects ? 1 : 0,
           cfg.windowMs, cfg.debug,
@@ -3063,7 +3104,8 @@ static void sendShowConfig()
           cfg.paperTrigger == PAPER_TRIG_ANY ? "any"
               : (cfg.paperTrigger == PAPER_TRIG_CLEAN ? "clean" : "piezo"),
           cfg.paperDirInvert ? 1 : 0,
-          cfg.paperJogSpeedMmS, (unsigned)cfg.servoLpDeg, (unsigned)cfg.servoLgDeg);
+          cfg.paperJogSpeedMmS, (unsigned)cfg.servoLpDeg, (unsigned)cfg.servoLgDeg,
+          cfg.frontEnabled ? 1 : 0);
     (void)n;
     emitLine(line);
 }
@@ -3248,10 +3290,16 @@ static inline void paperStepRise(uint32_t periodUs)
 // Startet den automatischen Vorschub (SET PAPERFEED mm, siehe processShot())
 // - wird ignoriert, wenn bereits ein Vorschub laeuft oder gerade manuell per
 // Schalter eingefaedelt wird (kein Ueberlagern zweier Bewegungen).
-static void startPaperFeed()
+// Rev 4.29.0: Vorschub nach dem Umschalten auf LG (siehe ACTION DISCIPLINE)
+#define DISC_LG_FEED_MM        5.0f
+#define DISC_LG_FEED_DELAY_MS  2000
+static bool     discFeedPending = false;   // Vorschub nach LG-Wechsel steht aus
+static uint32_t discFeedDueMs   = 0;       // millis(), ab wann er laufen darf
+
+static void startPaperFeedMm(float mm)
 {
     if (paperMode != PAPER_IDLE) return;
-    uint32_t steps = (uint32_t)lroundf(cfg.paperFeedMm * PAPER_STEPS_PER_MM);
+    uint32_t steps = (uint32_t)lroundf(mm * PAPER_STEPS_PER_MM);
     if (steps == 0) return;
     paperStepsTotal = steps;
     paperHalfSteps  = steps / 2;
@@ -3260,6 +3308,11 @@ static void startPaperFeed()
     paperEnable(true);
     paperMode       = PAPER_FEEDING;
     paperNextStepUs = (uint64_t)esp_timer_get_time();
+}
+
+static void startPaperFeed()
+{
+    startPaperFeedMm(cfg.paperFeedMm);
 }
 
 // Aus loop() bei jedem Durchlauf aufzurufen. Prueft zuerst die beiden
@@ -3335,12 +3388,22 @@ static void servicePaperStepper()
     // liefe das Papier nach dem Loslassen des Schalters ueberraschend weiter.
     if (paperMode == PAPER_JOG_FWD || paperMode == PAPER_JOG_REV) {
         paperFeedQueued = false;
+        discFeedPending = false;
+    }
+
+    // Rev 4.29.0: Vorschub nach dem Umschalten auf LG, sobald die Wartezeit
+    // um ist und kein anderer Vorschub laeuft. Ein in der Wartezeit
+    // vorgemerkter Scheibenwechsel laeuft erst danach (siehe unten).
+    if (discFeedPending && paperMode == PAPER_IDLE
+        && (int32_t)(millis() - discFeedDueMs) >= 0) {
+        discFeedPending = false;
+        if (cfg.paperAuto) startPaperFeedMm(DISC_LG_FEED_MM);
     }
 
     // Vorgemerkter Scheibenwechsel (ACTION TARGETCHANGE): starten, sobald der
     // vorherige Vorschub fertig ist. PAPERAUTO wird erneut geprueft, falls es
     // in der Zwischenzeit abgeschaltet wurde.
-    if (paperFeedQueued && paperMode == PAPER_IDLE) {
+    if (paperFeedQueued && paperMode == PAPER_IDLE && !discFeedPending) {
         paperFeedQueued = false;
         if (cfg.paperAuto) startPaperFeed();
     }
@@ -5536,6 +5599,8 @@ static void sendHelp()
         "#                            beruecksichtigen (Default 1/an) - 0 schliesst",
         "#                            den Kanal komplett aus (z.B. hardwareseitig",
         "#                            auffaellige Kanaele gezielt abschalten)",
+        "#   SET FRONT=<0|1>          Frontplatten-Sensor auswerten (Default 0/aus,",
+        "#                            ohne Sensor aus lassen - offener Eingang)",
         "#   SET PIEZO=<0|1>          Piezo (Stahlplatte, PIEZO_PIN) als Trigger-",
         "#                            Bestaetigung nutzen (Default 1/an)",
         "#   SET PIEZOREQ=<0|1>       1 (Default): bei SET PIEZO=1 wird ein Schuss",
@@ -5602,7 +5667,7 @@ static void sendHelp()
         "#                            geschwindigkeit bei SET DHT=0 bzw. ohne gueltige",
         "#                            Messung (Default 20.0 -> 343.2 m/s)",
         "#   SET DHT=<0|1>            Schallgeschwindigkeit aus der Temperatur des",
-        "#                            DHT22 (Default 0). STATUS zeigt",
+        "#                            DHT22 (Default 1). STATUS zeigt",
         "#                            sound_act_mps/sound_src/temp_c/rh_pct",
         "#",
         "# === Kalibrierung ===",
@@ -5766,6 +5831,7 @@ static const SetKey SET_KEYS[] = {
     { "WALKMAX",       "walk_max",    NT_U32,       0 },
     { "PIEZO",         "use_piezo",   NT_BOOL,      0 },
     { "PIEZOREQ",      "piezo_req",   NT_BOOL,      0 },
+    { "FRONT",         "front_en",    NT_BOOL,      0 },
     { "PIEZOMIN",      "piezo_min",   NT_U32,       0 },
     { "PIEZOMAX",      "piezo_max",   NT_U32,       0 },
     { "TESTCOOLDOWN",  "test_cd_ms",  NT_U32,       0 },
@@ -5920,6 +5986,7 @@ static bool nvsResetKey(const String &nameIn)
     loadConfig();
     applyMicGeometryCfg();
     applySoundSpeed();
+    applyFrontCfg();
     if ((name == "SERVOLP" && discipline == DISC_LP) || (name == "SERVOLG" && discipline == DISC_LG)) {
         setDiscipline(discipline, false);
     }
@@ -6141,6 +6208,19 @@ static bool handleSet(const String &raw)
         cfg.walkMaxUs = (uint32_t)v;
         saveVal<uint32_t>("walk_max", cfg.walkMaxUs);
         emitf("{\"type\":\"ok\",\"set\":\"walkmax\",\"value\":%u}\n", (unsigned)cfg.walkMaxUs);
+    } else if (key == "FRONT") {
+        // Rev 4.28.0: Frontplatten-Sensor an/aus, wirkt sofort
+        long v = val.toInt();
+        if (v != 0 && v != 1) { emitLine("{\"type\":\"error\",\"msg\":\"front 0|1\"}\n"); return true; }
+        cfg.frontEnabled = (v == 1);
+        saveVal<bool>("front_en", cfg.frontEnabled);
+        applyFrontCfg();
+        if (FRONT_PIN < 0) {
+            emitf("{\"type\":\"ok\",\"set\":\"front\",\"value\":%d,\"warn\":\"no front pin on this board\"}\n",
+                  cfg.frontEnabled ? 1 : 0);
+        } else {
+            emitf("{\"type\":\"ok\",\"set\":\"front\",\"value\":%d}\n", cfg.frontEnabled ? 1 : 0);
+        }
     } else if (key == "PIEZOREQ") {
         long v = val.toInt();
         if (v != 0 && v != 1) { emitLine("{\"type\":\"error\",\"msg\":\"piezoreq 0|1\"}\n"); return true; }
@@ -6243,7 +6323,7 @@ static bool handleSet(const String &raw)
                 Serial.printf("#   %d = %s\n", i, TEST_SENSOR_NAMES[i]);
             }
             Serial.printf("#   %c = %s\n", LEVEL_PIEZO_CHAR, TEST_SENSOR_NAMES[TEST_IDX_PIEZO]);
-            if (FRONT_PIN >= 0) {
+            if (FRONT_PIN >= 0 && cfg.frontEnabled) {
                 Serial.printf("#   %c = %s\n", LEVEL_FRONT_CHAR, TEST_SENSOR_NAMES[TEST_IDX_FRONT]);
             }
         }
@@ -6560,16 +6640,32 @@ static void handleActionCommand(const String &upperRest)
     // Scheibenwechsler LP/LG (Rev 4.25.0, siehe setDiscipline())
     if (upperRest.startsWith("DISCIPLINE=")) {
         String v = upperRest.substring(11);
+        const uint8_t prevDisc = discipline;
         if (v == "LP")      setDiscipline(DISC_LP, true);
         else if (v == "LG") setDiscipline(DISC_LG, true);
         else { emitLine("{\"type\":\"error\",\"msg\":\"action discipline lp|lg\"}\n"); return; }
+        // Rev 4.29.0: nach einem echten Wechsel auf LG verzoegerter Vorschub
+        // (siehe DISC_LG_FEED_*), zurueck auf LP verwirft ihn
+        bool feedPlanned = false;
+        if (discipline == DISC_LG && prevDisc != DISC_LG && cfg.paperAuto) {
+            discFeedPending = true;
+            discFeedDueMs   = millis() + DISC_LG_FEED_DELAY_MS;
+            feedPlanned     = true;
+        } else if (discipline == DISC_LP) {
+            discFeedPending = false;
+        }
         // Lochradius der Vorsatzscheibe mitsetzen (ein spaeteres SET ZHOLE
         // kann ihn weiterhin ueberschreiben)
         cfg.zHoleUm = discipline == DISC_LG ? ZHOLE_LG_UM : ZHOLE_LP_UM;
         saveVal<uint32_t>("z_hole", cfg.zHoleUm);
+        char feedBuf[48] = "";
+        if (feedPlanned) {
+            snprintf(feedBuf, sizeof(feedBuf), ",\"feed_mm\":%.1f,\"feed_delay_ms\":%d",
+                     DISC_LG_FEED_MM, DISC_LG_FEED_DELAY_MS);
+        }
         emitf("{\"type\":\"ok\",\"action\":\"discipline\",\"state\":\"%s\",\"servo_deg\":%u,"
-              "\"z_hole_um\":%lu}\n",
-              disciplineName(discipline), (unsigned)servoDeg, (unsigned long)cfg.zHoleUm);
+              "\"z_hole_um\":%lu%s}\n",
+              disciplineName(discipline), (unsigned)servoDeg, (unsigned long)cfg.zHoleUm, feedBuf);
         return;
     }
     if (upperRest.startsWith("SERVO=")) {
@@ -6603,7 +6699,7 @@ static void handleActionCommand(const String &upperRest)
             emitLine("{\"type\":\"error\",\"msg\":\"paper feed busy\"}\n");
             return;
         }
-        if (paperMode != PAPER_IDLE || paperFeedQueued) {
+        if (paperMode != PAPER_IDLE || paperFeedQueued || discFeedPending) {
             paperFeedQueued = true;
             emitLine("{\"type\":\"ok\",\"action\":\"targetchange\",\"state\":\"queued\"}\n");
             return;
@@ -7027,7 +7123,7 @@ static void handleOtaCommand(const String &raw, bool authed)
         if (otaConfirmArmed)                 busy = "confirm pending update first";
         else if (calActive)                  busy = "calibration running";
         else if (testMode || levelMode)      busy = "test mode active";
-        else if (paperMode != PAPER_IDLE || paperFeedQueued) busy = "paper feed busy";
+        else if (paperMode != PAPER_IDLE || paperFeedQueued || discFeedPending) busy = "paper feed busy";
         if (busy) { emitf("{\"type\":\"error\",\"msg\":\"%s\"}", busy); return; }
 
         if (otaActive) otaAbort("restart", false);   // neuer Anlauf des Hosts
@@ -7786,11 +7882,8 @@ void setup()
     pinMode(PIEZO_PIN, INPUT);
     attachInterrupt(digitalPinToInterrupt(PIEZO_PIN), piezoISR, RISING);
     // Frontplatte (Rev 4.19.0) nur, wenn das Layout sie hat (board_layout.h)
-    if (FRONT_PIN >= 0) {
-        const bool noPullup = FRONT_PIN >= 34 && FRONT_PIN <= 39;
-        pinMode(FRONT_PIN, noPullup ? INPUT : INPUT_PULLUP);
-        attachInterrupt(digitalPinToInterrupt(FRONT_PIN), frontISR, RISING);
-    }
+    // Seit Rev 4.28.0 nur bei SET FRONT=1 (applyFrontCfg())
+    applyFrontCfg();
     resetShotState();
 
     // Papiervorschub (siehe servicePaperStepper() oben): Treiber zunaechst

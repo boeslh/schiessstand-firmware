@@ -7,7 +7,7 @@ kann. Beschreibt den **Ist-Zustand**, keine geplanten Erweiterungen (dafür sieh
 `docs/remote-interaktion-konzept.md` im selben Repo).
 
 - Firmware-Datei: `src/schiessstand_firmware.ino`
-- Firmware-Version zum Zeitpunkt dieser Doku: **4.27.0**
+- Firmware-Version zum Zeitpunkt dieser Doku: **4.29.0**
 - Bei Abweichungen zwischen diesem Dokument und dem Quellcode gilt der
   Quellcode als maßgeblich.
 - Rev 4.9.0 hat die erste Umsetzungsstufe aus
@@ -143,6 +143,19 @@ kann. Beschreibt den **Ist-Zustand**, keine geplanten Erweiterungen (dafür sieh
   mit) und `ACTION SERVO=<0-180>` (5.5), `SET
   SERVOLP`/`SET SERVOLG` (5.2, Default 30°/150°). `status` trägt
   `discipline` und `servo_deg`, `config` `servo_lp_deg` und `servo_lg_deg`.
+
+- Rev 4.29.0: **Vorschub nach dem Umschalten auf LG**: nach einem Wechsel
+  per `ACTION DISCIPLINE=LG` folgt 2 s später (Wechsler dann sicher in
+  Position) ein Vorschub von 5 mm, nur bei `PAPERAUTO=1`. Ein
+  `ACTION TARGETCHANGE` in dieser Zeit läuft erst danach. Siehe 5.5.
+
+- Rev 4.28.0: **Frontplatten-Sensor abschaltbar**: `SET FRONT=0|1`,
+  Default 0 (aus). Ohne angeschlossenen Sensor löste der offene Eingang
+  Fehlauslösungen aus. Wirkt sofort, `config` trägt `front`.
+
+- Rev 4.27.1: **Neuer Werks-Default `DHT` 1** (Schallgeschwindigkeit aus
+  dem DHT22). Ohne Sensor gilt nach 5 min ohne gültige Messung wie bisher
+  die Ersatztemperatur `TEMP`.
 
 - Rev 4.27.0: **Neue Werks-Defaults `BUFFER` 1 und `CAPTURE` `MCPWM`**.
   `BUFFER` hängt ohne gespeicherten Wert nicht mehr von `ALGO` ab.
@@ -435,9 +448,9 @@ Gesendet: auf `SHOW`-Befehl, und automatisch am Ende von `CAL START`
  "walk_k":0.000,"walk_cal":0,"walk_max_us":150,
  "use_piezo":1,"piezo_req":1,"piezo_min_us":100,"piezo_max_us":1400,
  "test_cooldown_ms":3000,"offset_x_um":0,"offset_y_um":0,
- "temp_set_c":20.0,"dht":0,"raw_log":0,"zones":0,"z_hole_um":0,
+ "temp_set_c":20.0,"dht":1,"raw_log":0,"zones":0,"z_hole_um":0,
  "paper_feed_mm":50.00,"paper_speed_mmps":5.00,"paper_auto":1,
- "paper_trigger":"piezo","paper_dir_invert":1,"paper_jog_speed_mmps":75.00,"servo_lp_deg":45,"servo_lg_deg":133}
+ "paper_trigger":"piezo","paper_dir_invert":1,"paper_jog_speed_mmps":75.00,"servo_lp_deg":45,"servo_lg_deg":133,"front":0}
 ```
 
 Feldbedeutung deckungsgleich mit den `SET`-Parametern in Abschnitt 5 (gleicher
@@ -820,6 +833,7 @@ Werte case-sensitiv.
 | `WALKK` | 0.0-1.0 | 0.0 | – | **seit Rev 4.14.0**: Amplituden-Korrektur über die Pulsbreite, siehe 7.1. Je Mic `t += WALKK·(w − w̄)` mit `w` = Pulsbreite (`air_w_ns`), `w̄` = Mittel der gültigen Breiten dieses Schusses. 0 = aus, 0.5 = Pulsmitte (für eine symmetrische Halbwelle amplitudenunabhängig). Wirkt sofort, aber **nur bei aktivem `CAPTURE=MCPWM`** (sonst `warn` in der `ok`-Antwort), in beiden `ALGO`-Pfaden |
 | `WALKCAL` | 0/1 | 0 | – | **seit Rev 4.14.0**: 1 = `CAL START` bestimmt `WALKK` zusammen mit den Offsets (Start beim aktuellen Wert) und speichert ihn |
 | `WALKMAX` | 5-500 (µs) | 150 | – | **seit Rev 4.14.0**: größte plausible Pulsbreite; längere gelten als ungültig (`null`), das Mic bleibt dann unkorrigiert |
+| `FRONT` | 0/1 | 0 | – | **seit Rev 4.28.0**: Frontplatten-Sensor (Treffer neben die Scheibe, `shot` mit `"front":1`) auswerten. 0 = aus, der Eingang wird ignoriert - ohne angeschlossenen Sensor aus lassen, der offene Eingang löst sonst Fehltreffer aus. Wirkt sofort |
 | `PIEZOREQ` | 0/1 | 1 | – | nur wirksam bei `PIEZO=1` und `ALGO=CLASSIC`: 1 = Schuss ohne gültige Piezo-Bestätigung wird `reject` (siehe 4.5, Schritt 3b), 0 = `shot` mit `piezo_ok:0`/`clean:0` |
 | `PIEZOMIN` | 0-5000 (µs) | 100 | – | Min. erwartete Piezo-Verzögerung nach dem ersten Luft-Ereignis |
 | `PIEZOMAX` | 0-5000 (µs) | 1400 | – | Max. erwartete Piezo-Verzögerung / Ausreißer-Obergrenze |
@@ -836,7 +850,7 @@ Werte case-sensitiv.
 | `ZBLEND` | 0–10000 | 2250 | 0.001 mm | **seit Rev 4.17.0**: lineare Überblendung ± um jede Zonengrenze (ein Diabolo am Rand trifft beide Bereiche) |
 | `ZCAL` | `<A\|B\|C>,<dist0>,…,<dist5>,<offx>,<offy>` bzw. `<A\|B\|C>,OFF` | OFF | 0.001 mm | **seit Rev 4.17.0**: Satz einer Zone, atomar (alle 8 Werte geprüft, dann geschrieben). Seit Rev 4.20.0 ohne Schallgeschwindigkeit: `dist` ±10000 wie `DIST<i>`, `offx/offy` ±50000. `OFF` = Zone nutzt die Basiswerte. Antwort `{"type":"ok","set":"zcal","zone":"A","valid":1}` |
 | `RAWLOG` | 0/1 | 0 | – | **seit Rev 4.16.0**: 1 = zu jedem gültigen Schuss ein `raw`-Telegramm mit allen unkorrigierten Flanken und Parametern (siehe 4.5c). Wirkt sofort. Seit Rev 4.23.0 kommt `raw` während `CAL START` unabhängig von diesem Wert immer |
-| `DHT` | 0/1 | 0 | – | **seit Rev 4.15.0**: 1 = Schallgeschwindigkeit aus der Temperatur des DHT22 (siehe 7.2; seit Rev 4.20.0 ohne Luftfeuchte), Messung alle 30 s in Ruhephasen, erste Messung ca. 2,5 s nach dem Einschalten. 0 = Ersatztemperatur `TEMP`. Wirkt sofort |
+| `DHT` | 0/1 | 1 (seit Rev 4.27.1, vorher 0) | – | **seit Rev 4.15.0**: 1 = Schallgeschwindigkeit aus der Temperatur des DHT22 (siehe 7.2; seit Rev 4.20.0 ohne Luftfeuchte), Messung alle 30 s in Ruhephasen, erste Messung ca. 2,5 s nach dem Einschalten. 0 = Ersatztemperatur `TEMP`. Wirkt sofort |
 | `PAPERFEED` | 10.0-100.0 (mm) | 50.0 | – | Vorschubstrecke je Auslösung |
 | `PAPERSPEED` | 0.5-30.0 (mm/s) | 20.0 | – | Geschwindigkeit 1. Hälfte, danach Abbremsrampe |
 | `PAPERAUTO` | 0\|1 | 1 | – | automatischen Vorschub überhaupt ausführen |
@@ -909,7 +923,7 @@ Konfiguration zu ändern.
 | `ACTION LIGHT=ON` | schaltet die Standbeleuchtung (GPIO22) sofort fest an, **pausiert** die automatische Verbindungsanzeige (3.8) komplett | `{"type":"ok","action":"light","state":"on"}` |
 | `ACTION LIGHT=OFF` | wie `ON`, aber fest aus | `{"type":"ok","action":"light","state":"off"}` |
 | `ACTION LIGHT=AUTO` | gibt die Kontrolle zurück an die automatische Verbindungsanzeige | `{"type":"ok","action":"light","state":"auto"}` |
-| `ACTION DISCIPLINE=LP` / `=LG` | **seit Rev 4.25.0**: Umschalten der Disziplin. Fährt den Scheibenwechsler in die LP- bzw. LG-Stellung (`SET SERVOLP`/`SERVOLG`) und setzt den Lochradius der Vorsatzscheibe `ZHOLE` passend (LP 29750, LG 15250) - der Host braucht dafür nur diesen einen Befehl, ein anschließendes `SET ZHOLE` überschreibt den Wert. Stellung und `ZHOLE` werden gespeichert, die Stellung wird nach einem Neustart wieder angefahren. Servo an GPIO2, 50 Hz, 500-2500 µs für 0-180°; steigender Winkel = gegen den Uhrzeigersinn, LP (nach rechts gedreht) hat daher den kleineren Winkel. Das Signal liegt dauerhaft an, der Servo hält die Stellung aktiv | `{"type":"ok","action":"discipline","state":"lp","servo_deg":45,"z_hole_um":29750}` |
+| `ACTION DISCIPLINE=LP` / `=LG` | **seit Rev 4.25.0**: Umschalten der Disziplin. Fährt den Scheibenwechsler in die LP- bzw. LG-Stellung (`SET SERVOLP`/`SERVOLG`) und setzt den Lochradius der Vorsatzscheibe `ZHOLE` passend (LP 29750, LG 15250) - der Host braucht dafür nur diesen einen Befehl, ein anschließendes `SET ZHOLE` überschreibt den Wert. Stellung und `ZHOLE` werden gespeichert, die Stellung wird nach einem Neustart wieder angefahren. Servo an GPIO2, 50 Hz, 500-2500 µs für 0-180°; steigender Winkel = gegen den Uhrzeigersinn, LP (nach rechts gedreht) hat daher den kleineren Winkel. Das Signal liegt dauerhaft an, der Servo hält die Stellung aktiv. **Seit Rev 4.29.0:** nach einem echten Wechsel auf LG (vorher LP oder manuell) und bei `PAPERAUTO=1` folgt 2 s später ein Vorschub von 5 mm (Antwort dann mit `feed_mm`/`feed_delay_ms`). Ein `ACTION TARGETCHANGE` in diesen 2 s wird vorgemerkt (`"state":"queued"`) und läuft direkt nach dem 5-mm-Vorschub; der Host kann ihn also gleich nach `DISCIPLINE` schicken. Zurück auf LP oder manuelles Einfädeln verwirft den ausstehenden Vorschub | `{"type":"ok","action":"discipline","state":"lp","servo_deg":45,"z_hole_um":29750}`, bei LG z. B. `{"type":"ok","action":"discipline","state":"lg","servo_deg":133,"z_hole_um":15250,"feed_mm":5.0,"feed_delay_ms":2000}` |
 | `ACTION SERVO=<0-180>` | **seit Rev 4.25.0**: fährt einen beliebigen Winkel an, zum Ermitteln der Winkel für `SERVOLP`/`SERVOLG`. Wird nicht gespeichert, `discipline` steht danach auf `"manual"` | `{"type":"ok","action":"servo","servo_deg":90}` |
 | `ACTION TARGETCHANGE` | Scheibenwechsel/Papiervorschub (neue Scheibe, Probe → Wertung) um `PAPERFEED` mm: kein `shot`-Telegramm, kein Zähler-Inkrement, kein Abschluss-Telegramm (siehe 7.5). **Seit Rev 4.22.0:** bei `PAPERAUTO=0` kein Vorschub; läuft gerade ein Vorschub, wird der Scheibenwechsel vorgemerkt und direkt danach ausgeführt (höchstens einer, manuelles Einfädeln verwirft ihn) | `{"type":"ok","action":"targetchange","state":"started"}`, `..."state":"queued"}`, `..."state":"skipped","reason":"paperauto"}` oder (nur während des manuellen Einfädelns) `{"type":"error","msg":"paper feed busy"}` |
 

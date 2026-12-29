@@ -1,6 +1,18 @@
 /*
  * ============================================================================
  *  Elektronischer Schießstand – ESP32 Firmware
+ *  Rev 4.30.0 – TCP-Server-Modus fuer WLAN: SET TCPMODE=CLIENT|SERVER (Default
+ *              CLIENT = bisheriges Verhalten, Stand verbindet sich mit
+ *              HOST:PORT). SERVER: der Stand wartet auf LISTENPORT (SET
+ *              LISTENPORT, Default 1000 wie beim ETH-Adapter), der Stand-PC
+ *              verbindet sich mit IP:LISTENPORT des Stands - wie bei einem
+ *              Adapter-Stand, HOST/PORT werden nicht gebraucht. Eine neue
+ *              Verbindung ersetzt eine bestehende (der Server kann nach einem
+ *              Absturz sofort neu verbinden, auch wenn die alte Verbindung
+ *              noch halb offen ist). Beide Werte wirken nach REBOOT und
+ *              laufen ueber das Sicherheitsnetz (NET CONFIRM). SHOWNET traegt
+ *              "tcp_mode" und "listen_port". Die PORT-Warnung kommt nur noch
+ *              im CLIENT-Modus.
  *  Rev 4.29.1 – Laenge des LG-Vorschubs per SET LGFEED=<0.0-50.0> mm einstellbar
  *              (Default 5.0, 0 = kein Vorschub, NVS "lg_feed"), config
  *              traegt "lg_feed_mm".
@@ -1299,12 +1311,14 @@
 // Konstanten & Werks-Defaults (greifen nur bei leerem NVS)
 // ---------------------------------------------------------------------------
 
-#define FW_VERSION   "4.29.1"
+#define FW_VERSION   "4.30.0"
 
 // Rev 4.26.0: erwarteter Bereich fuer SET PORT - ausserhalb nur Warnhinweis
 #define PORT_WARN_MIN  9200
 #define PORT_WARN_MAX  9299
 #define PORT_OUT_OF_RANGE(p) ((p) < PORT_WARN_MIN || (p) > PORT_WARN_MAX)
+// Rev 4.30.0: Port, auf dem der Stand bei SET TCPMODE=SERVER wartet
+#define LISTEN_PORT_DEFAULT  1000
 
 // Rev 4.29.1: Vorschub nach dem Umschalten auf LG (SET LGFEED, ACTION DISCIPLINE)
 #define DISC_LG_FEED_MM_DEFAULT  5.0f
@@ -1314,7 +1328,7 @@
 // SET_KEYS weiter unten) - hier oben, da Arduino Funktionsprototypen vor
 // die erste Funktion setzt
 enum NvsType : uint8_t { NT_STR, NT_U8, NT_U16, NT_U32, NT_I32, NT_BOOL, NT_FLOAT,
-                         NT_TRANSPORT, NT_ALGO, NT_PTRIG, NT_CAPTURE };
+                         NT_TRANSPORT, NT_ALGO, NT_PTRIG, NT_CAPTURE, NT_TCPMODE };
 #define SK_NET     0x01   // Netzwerk-Wert: Sicherheitsnetz + Reboot noetig
 #define SK_REBOOT  0x02   // wirkt erst nach Reboot
 #define SK_SECRET  0x04   // Wert nie ausgeben
@@ -1704,6 +1718,9 @@ struct DeviceConfig {
                             // ohne Pruefung - wirkt sofort
     uint32_t linkBaud;      // Baudrate des Adapter-UART (SET LINKBAUD,
                             // Default 115200, wirkt nach REBOOT)
+    bool     tcpServer;     // Rev 4.30.0: SET TCPMODE=SERVER - Stand wartet
+                            // auf LISTENPORT statt HOST:PORT anzurufen
+    uint16_t listenPort;    // Rev 4.30.0: SET LISTENPORT, Default 1000
 };
 
 static DeviceConfig cfg;
@@ -1812,6 +1829,8 @@ static void loadConfig()
     if (cfg.transportMode > TRANSPORT_SERIAL) cfg.transportMode = TRANSPORT_WLAN;
     cfg.linkBaud   = prefs.getUInt("link_baud", LINK_BAUD_DEFAULT);
     cfg.linkAuth   = prefs.getBool("link_auth", true);
+    cfg.tcpServer  = prefs.getBool("tcp_srv", false);          // Rev 4.30.0
+    cfg.listenPort = prefs.getUShort("listen_port", LISTEN_PORT_DEFAULT);
     prefs.end();
     applyPskHex(cfg.pskHex);
 }
@@ -1978,6 +1997,8 @@ static void armNetWatchdogIfNeeded()
     prefs.putString("dns_prv", cfg.dns);
     prefs.putUChar("transport_prv", cfg.transportMode);   // Rev 4.23.0
     prefs.putUInt("lbaud_prv", cfg.linkBaud);
+    prefs.putBool("tcpsrv_prv", cfg.tcpServer);           // Rev 4.30.0
+    prefs.putUShort("lport_prv", cfg.listenPort);
     prefs.putBool("net_pnd", true);
     prefs.end();
     netSnapshotArmedThisBoot = true;
@@ -3161,7 +3182,8 @@ static void sendShowNetConfig()
           "\"subnet\":\"%s\",\"dns\":\"%s\","
           "\"wifi_ip\":\"%s\",\"tcp_connected\":%s,"
           "\"transport\":\"%s\",\"transport_active\":\"%s\",\"link_baud\":%lu,"
-          "\"link_auth\":%d,\"link_host_ok\":%d%s}\n",
+          "\"link_auth\":%d,\"link_host_ok\":%d,"
+          "\"tcp_mode\":\"%s\",\"listen_port\":%u%s}\n",
           deviceMac,
           cfg.ssid.c_str(),
           cfg.pass.length() ? "****" : "",
@@ -3170,7 +3192,8 @@ static void sendShowNetConfig()
           cfg.subnet.c_str(), cfg.dns.c_str(),
           wifiIp, tcp.connected() ? "true" : "false",
           transportName(cfg.transportMode), transportName(transportActive),
-          (unsigned long)cfg.linkBaud, cfg.linkAuth ? 1 : 0, linkHostOk ? 1 : 0, netPendBuf);
+          (unsigned long)cfg.linkBaud, cfg.linkAuth ? 1 : 0, linkHostOk ? 1 : 0,
+          cfg.tcpServer ? "server" : "client", (unsigned)cfg.listenPort, netPendBuf);
     (void)n;
     emitLine(line);
 }
@@ -5542,6 +5565,11 @@ static void sendHelp()
         "#                            GPIO33, RX GPIO32) fuer Serial-to-Ethernet, nur",
         "#                            JSON, signiert wie TCP. Die USB-Konsole gibt immer",
         "#                            alles aus",
+        "#   SET TCPMODE=<CLIENT|SERVER>  WLAN-Verbindung (Default CLIENT, Reboot,",
+        "#                            NET CONFIRM): CLIENT = Stand verbindet sich mit",
+        "#                            HOST:PORT; SERVER = Stand wartet auf LISTENPORT,",
+        "#                            der Stand-PC verbindet sich (wie beim Adapter)",
+        "#   SET LISTENPORT=<1-65535> Port im SERVER-Modus (Default 1000, Reboot)",
         "#   SET LINKBAUD=<9600-921600>  Baudrate des Adapter-UART (Default 115200,",
         "#                            wirkt nach REBOOT, NET CONFIRM noetig)",
         "#   SET LINKAUTH=<0|1>       Signatur auf dem Adapter-UART (Default 1): 0 =",
@@ -5808,6 +5836,8 @@ static const SetKey SET_KEYS[] = {
     { "PORT",          "port",        NT_U16,       SK_NET },
     { "TRANSPORTMODE", "transport",   NT_TRANSPORT, SK_NET },
     { "LINKBAUD",      "link_baud",   NT_U32,       SK_NET },
+    { "TCPMODE",       "tcp_srv",     NT_TCPMODE,   SK_NET },
+    { "LISTENPORT",    "listen_port", NT_U16,       SK_NET },
     { "STATIC",        "static_ip",   NT_BOOL,      SK_NET },
     { "IP",            "ip",          NT_STR,       SK_NET },
     { "GW",            "gateway",     NT_STR,       SK_NET },
@@ -5929,6 +5959,9 @@ static void formatNvsValue(const SetKey &k, char *out, size_t len)
     }
     case NT_CAPTURE:
         snprintf(out, len, "\"%s\"", prefs.getBool(k.nvs, false) ? "MCPWM" : "ISR");
+        break;
+    case NT_TCPMODE:
+        snprintf(out, len, "\"%s\"", prefs.getBool(k.nvs, false) ? "SERVER" : "CLIENT");
         break;
     }
 }
@@ -6060,6 +6093,25 @@ static bool handleSet(const String &raw)
               v.c_str(),
               (m != TRANSPORT_WLAN && (authPskLen == 0 || !cfg.linkAuth))
                   ? ",\"warn\":\"no psk - adapter commands unauthenticated\"" : "");
+    } else if (key == "TCPMODE") {
+        // Rev 4.30.0: wirkt nach REBOOT, Sicherheitsnetz wie TRANSPORTMODE
+        String v = val; v.toUpperCase(); v.trim();
+        if (v != "CLIENT" && v != "SERVER") {
+            emitLine("{\"type\":\"error\",\"msg\":\"tcpmode client|server\"}\n");
+            return true;
+        }
+        armNetWatchdogIfNeeded();
+        cfg.tcpServer = (v == "SERVER");
+        saveVal<bool>("tcp_srv", cfg.tcpServer);
+        emitf("{\"type\":\"ok\",\"set\":\"tcpmode\",\"value\":\"%s\",\"reboot_required\":true}\n",
+              cfg.tcpServer ? "server" : "client");
+    } else if (key == "LISTENPORT") {
+        long p = val.toInt();
+        if (p < 1 || p > 65535) { emitLine("{\"type\":\"error\",\"msg\":\"listenport 1-65535\"}\n"); return true; }
+        armNetWatchdogIfNeeded();
+        cfg.listenPort = (uint16_t)p; saveVal<uint16_t>("listen_port", cfg.listenPort);
+        emitf("{\"type\":\"ok\",\"set\":\"listenport\",\"value\":%u,\"reboot_required\":true}\n",
+              (unsigned)cfg.listenPort);
     } else if (key == "LINKBAUD") {
         long b = val.toInt();
         if (b < 9600 || b > 921600) { emitLine("{\"type\":\"error\",\"msg\":\"linkbaud 9600-921600\"}\n"); return true; }
@@ -7599,6 +7651,50 @@ static bool tcpPeerGone()
     }
 }
 
+// Rev 4.30.0: Keepalive-Optionen fuer eine neue TCP-Verbindung (beide Modi)
+static void tcpSetupSocket()
+{
+    tcp.setNoDelay(true);
+    const int ka = 1, kaIdle = TCP_KA_IDLE_S, kaIntvl = TCP_KA_INTVL_S,
+              kaCnt = TCP_KA_CNT;
+    tcp.setSocketOption(SOL_SOCKET,  SO_KEEPALIVE,  &ka,      sizeof(ka));
+    tcp.setSocketOption(IPPROTO_TCP, TCP_KEEPIDLE,  &kaIdle,  sizeof(kaIdle));
+    tcp.setSocketOption(IPPROTO_TCP, TCP_KEEPINTVL, &kaIntvl, sizeof(kaIntvl));
+    tcp.setSocketOption(IPPROTO_TCP, TCP_KEEPCNT,   &kaCnt,   sizeof(kaCnt));
+}
+
+// Rev 4.30.0: SET TCPMODE=SERVER - Stand wartet auf cfg.listenPort. Der
+// Listen-Socket wird nach der ersten WLAN-Verbindung geoeffnet und bleibt
+// offen. Eine neue Verbindung ersetzt eine bestehende.
+static WiFiServer *tcpListen = nullptr;
+static void serviceTcpServer()
+{
+    if (!tcpListen) {
+        tcpListen = new WiFiServer(cfg.listenPort);
+        tcpListen->begin();
+        tcpListen->setNoDelay(true);
+        Serial.printf("# TCP-Server wartet auf %s:%u\n",
+                      WiFi.localIP().toString().c_str(), (unsigned)cfg.listenPort);
+    }
+    if (tcp.connected() && tcp.available() == 0 && tcpPeerGone()) {
+        Serial.println("# TCP-Verbindung vom Stand-PC beendet - warte auf neue");
+        tcp.stop();
+    }
+    if (tcpListen->hasClient()) {
+        WiFiClient c = tcpListen->accept();
+        if (c) {
+            if (tcp.connected()) {
+                Serial.println("# TCP: neue Verbindung ersetzt die bestehende");
+                tcp.stop();
+            }
+            tcp = c;
+            tcpSetupSocket();
+            Serial.printf("# TCP verbunden von %s\n", tcp.remoteIP().toString().c_str());
+            sendStatus();
+        }
+    }
+}
+
 static void maintainNetwork()
 {
     if (!wifiEnabled) return;
@@ -7631,6 +7727,8 @@ static void maintainNetwork()
         connectBackoffMs     = 1000;
     }
 
+    if (cfg.tcpServer) { serviceTcpServer(); return; }   // Rev 4.30.0
+
     if (tcp.connected() && tcp.available() == 0 && tcpPeerGone()) {
         Serial.println("# TCP-Verbindung vom Stand-PC beendet - baue neu auf");
         tcp.stop();
@@ -7652,13 +7750,7 @@ static void maintainNetwork()
 
         Serial.printf("# TCP connect %s:%u ...\n", cfg.host.c_str(), cfg.port);
         if (tcp.connect(cfg.host.c_str(), cfg.port, 2000)) {
-            tcp.setNoDelay(true);
-            const int ka = 1, kaIdle = TCP_KA_IDLE_S, kaIntvl = TCP_KA_INTVL_S,
-                      kaCnt = TCP_KA_CNT;
-            tcp.setSocketOption(SOL_SOCKET,  SO_KEEPALIVE,  &ka,      sizeof(ka));
-            tcp.setSocketOption(IPPROTO_TCP, TCP_KEEPIDLE,  &kaIdle,  sizeof(kaIdle));
-            tcp.setSocketOption(IPPROTO_TCP, TCP_KEEPINTVL, &kaIntvl, sizeof(kaIntvl));
-            tcp.setSocketOption(IPPROTO_TCP, TCP_KEEPCNT,   &kaCnt,   sizeof(kaCnt));
+            tcpSetupSocket();
             connectBackoffMs = 1000;
             Serial.println("# TCP verbunden");
             sendStatus();
@@ -7714,6 +7806,10 @@ static void serviceNetWatchdog()
         prefs.putUChar("transport", prefs.getUChar("transport_prv", TRANSPORT_WLAN));
     if (prefs.isKey("lbaud_prv"))
         prefs.putUInt("link_baud", prefs.getUInt("lbaud_prv", LINK_BAUD_DEFAULT));
+    if (prefs.isKey("tcpsrv_prv"))   // Rev 4.30.0
+        prefs.putBool("tcp_srv", prefs.getBool("tcpsrv_prv", false));
+    if (prefs.isKey("lport_prv"))
+        prefs.putUShort("listen_port", prefs.getUShort("lport_prv", LISTEN_PORT_DEFAULT));
     prefs.putBool("net_pnd", false);
     prefs.end();
     delay(100);
@@ -7845,7 +7941,10 @@ void setup()
     otaBootCheck();                // Boot nach OTA-Update? (ggf. Ruecksprung)
     initDeviceMac();
     loadConfig();
-    if (PORT_OUT_OF_RANGE(cfg.port)) {
+    if (cfg.tcpServer) {
+        Serial.printf("# TCPMODE=SERVER: warte auf Port %u (HOST/PORT ungenutzt)\n",
+                      (unsigned)cfg.listenPort);
+    } else if (PORT_OUT_OF_RANGE(cfg.port)) {
         Serial.printf("# WARNUNG: PORT=%u liegt ausserhalb %d-%d - bitte pruefen (SET PORT=...)\n",
                       cfg.port, PORT_WARN_MIN, PORT_WARN_MAX);
     }

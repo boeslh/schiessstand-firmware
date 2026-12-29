@@ -7,7 +7,7 @@ kann. Beschreibt den **Ist-Zustand**, keine geplanten Erweiterungen (dafür sieh
 `docs/remote-interaktion-konzept.md` im selben Repo).
 
 - Firmware-Datei: `src/schiessstand_firmware.ino`
-- Firmware-Version zum Zeitpunkt dieser Doku: **4.29.1**
+- Firmware-Version zum Zeitpunkt dieser Doku: **4.30.0**
 - Bei Abweichungen zwischen diesem Dokument und dem Quellcode gilt der
   Quellcode als maßgeblich.
 - Rev 4.9.0 hat die erste Umsetzungsstufe aus
@@ -143,6 +143,12 @@ kann. Beschreibt den **Ist-Zustand**, keine geplanten Erweiterungen (dafür sieh
   mit) und `ACTION SERVO=<0-180>` (5.5), `SET
   SERVOLP`/`SET SERVOLG` (5.2, Default 30°/150°). `status` trägt
   `discipline` und `servo_deg`, `config` `servo_lp_deg` und `servo_lg_deg`.
+
+- Rev 4.30.0: **TCP-Server-Modus für WLAN**: `SET TCPMODE=CLIENT|SERVER`
+  (Default `CLIENT` = bisher) und `SET LISTENPORT` (Default 1000). Bei
+  `SERVER` wartet der Stand auf `LISTENPORT`, der Stand-PC verbindet sich mit
+  IP:Port des Stands - wie bei einem Adapter-Stand, `HOST`/`PORT` werden
+  nicht gebraucht. `SHOWNET` trägt `tcp_mode` und `listen_port`. Siehe 5.2.
 
 - Rev 4.29.1: Länge des LG-Vorschubs per **`SET LGFEED=<0.0-50.0>`** (mm,
   Default 5.0, 0 = kein Vorschub). `config` trägt `lg_feed_mm`.
@@ -477,7 +483,7 @@ Gesendet nur auf `SHOWNET`-Befehl (nicht automatisch bei Connect).
  "host":"192.168.9.2","port":9201,"static_ip":1,"ip":"192.168.9.21","gateway":"192.168.9.1",
  "subnet":"255.255.255.0","dns":"","wifi_ip":"192.168.1.42",
  "tcp_connected":true,"transport":"wlan","transport_active":"wlan",
- "link_baud":115200,"link_auth":1,"link_host_ok":0,"net_pending":false}
+ "link_baud":115200,"link_auth":1,"link_host_ok":0,"tcp_mode":"client","listen_port":1000,"net_pending":false}
 ```
 
 | Feld | Bedeutung |
@@ -807,6 +813,8 @@ Werte case-sensitiv.
 | `HOST` | IP/Hostname | `192.168.9.2` | ✅ | Ziel-Host (Stand-PC) |
 | `PORT` | 1-65535 | 9201 | ✅ | TCP-Port des Stand-PC. Außerhalb 9200-9299 (seit Rev 4.26.0) Warnhinweis: `{"type":"ok","set":"port","reboot_required":true,"warning":"port 9002 ausserhalb 9200-9299"}`, beim Start `# WARNUNG: ...` auf USB |
 | `TRANSPORTMODE` | `WLAN`\|`HYBRID`\|`SERIAL` | `WLAN` | ✅ | **seit Rev 4.23.0**: Ausgabeweg der Telegramme, siehe 2.1. Wirkt nach `REBOOT`. Antwort `{"type":"ok","set":"transportmode","value":"SERIAL","reboot_required":true}`, bei `HYBRID`/`SERIAL` ohne PSK zusätzlich `warn` |
+| `TCPMODE` | `CLIENT`\|`SERVER` | `CLIENT` | ✅ | **seit Rev 4.30.0**: Verbindungsaufbau über WLAN. `CLIENT` = der Stand verbindet sich mit `HOST:PORT` und baut die Verbindung bei Abbruch selbst neu auf. `SERVER` = der Stand wartet auf `LISTENPORT`, der Stand-PC verbindet sich mit IP:`LISTENPORT` des Stands (wie bei einem Adapter-Stand) und muss bei Abbruch selbst neu verbinden; `HOST`/`PORT` sind dann ungenutzt. Eine neue Verbindung ersetzt eine bestehende. Feste IP bzw. DHCP-Reservierung nötig. Telegramme, Signatur und Puffer wie bei `CLIENT`. Nach `REBOOT`, `NET CONFIRM` nötig |
+| `LISTENPORT` | 1-65535 | 1000 | ✅ | **seit Rev 4.30.0**: Port, auf dem der Stand bei `TCPMODE=SERVER` wartet |
 | `LINKBAUD` | 9600-921600 | 115200 | ✅ | **seit Rev 4.23.0**: Baudrate des Adapter-UART, wirkt nach `REBOOT` |
 | `LINKAUTH` | 0/1 | 1 | – | **seit Rev 4.23.0**: Signatur auf dem Adapter-UART. `0` = Telegramme ohne Signatur-Präfix, Befehle ohne Prüfung (jeder mit Zugang zum Adapter im LAN kann dann Befehle senden). Wirkt sofort; die `ok`-Antwort geht noch mit der bisherigen Einstellung raus. Bei aktivem `HYBRID`/`SERIAL` und `0` mit `warn`. TCP und USB-Konsole sind davon nicht betroffen |
 | `LANE` | 1-999 | 1 | – | Bahnnummer |

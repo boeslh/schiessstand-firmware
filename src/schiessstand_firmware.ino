@@ -1,6 +1,14 @@
 /*
  * ============================================================================
  *  Elektronischer Schießstand – ESP32 Firmware
+ *  Rev 4.31.0 – Testmodus-Ausgaben auch ueber den Adapter-UART (ETH2Serial):
+ *              jede Klartextzeile des Testmodus (Sensoren, Trennlinie,
+ *              PAPER-Zeilen) geht zusaetzlich als JSON-Telegramm
+ *              {"type":"test","msg":"AIR0 links-unten     +0.000 ms"} auf den
+ *              Adapter (emitTestLine()), signiert wie alle Telegramme dort.
+ *              Bei TRANSPORTMODE HYBRID/SERIAL immer, bei WLAN dann, wenn
+ *              SET TESTMODE=1 ueber den Adapter kam. USB und TCP bekommen
+ *              die Klartextzeilen wie bisher.
  *  Rev 4.30.0 – TCP-Server-Modus fuer WLAN: SET TCPMODE=CLIENT|SERVER (Default
  *              CLIENT = bisheriges Verhalten, Stand verbindet sich mit
  *              HOST:PORT). SERVER: der Stand wartet auf LISTENPORT (SET
@@ -1311,7 +1319,7 @@
 // Konstanten & Werks-Defaults (greifen nur bei leerem NVS)
 // ---------------------------------------------------------------------------
 
-#define FW_VERSION   "4.30.0"
+#define FW_VERSION   "4.31.0"
 
 // Rev 4.26.0: erwarteter Bereich fuer SET PORT - ausserhalb nur Warnhinweis
 #define PORT_WARN_MIN  9200
@@ -3254,6 +3262,26 @@ static inline uint32_t paperStepPeriodUsForSpeed(float mmPerS)
     return (uint32_t)(1.0e6f / (mmPerS * PAPER_STEPS_PER_MM));
 }
 
+// Rev 4.31.0: Testmodus-Zeile ausgeben. USB/TCP wie bisher als Klartext
+// (emitLine), zusaetzlich als {"type":"test","msg":...} auf den Adapter-UART
+// (dort gehen nur JSON-Telegramme raus, siehe linkWriteLine()): bei
+// TRANSPORTMODE HYBRID/SERIAL immer, bei WLAN, wenn der Testmodus ueber den
+// Adapter eingeschaltet wurde (testViaLink).
+static bool testViaLink = false;
+static void emitTestLine(const char *text)
+{
+    emitLine(text);
+    if (!(transportActive != TRANSPORT_WLAN || testViaLink)) return;
+    char json[160];
+    size_t o = (size_t)snprintf(json, sizeof(json), "{\"type\":\"test\",\"msg\":\"");
+    for (const char *c = text; *c && o + 4 < sizeof(json); c++) {
+        if (*c == '"' || *c == '\\') json[o++] = '\\';
+        json[o++] = ((uint8_t)*c < 0x20) ? ' ' : *c;
+    }
+    json[o++] = '"'; json[o++] = '}'; json[o] = '\0';
+    linkWriteLine(json, o, nullptr);
+}
+
 // SET TESTMODE=1 (siehe testMode weiter oben): gibt bei jeder Aenderung von
 // EN/DIR eine Klartext-Zeile aus (Verkabelungs-/Elektronik-Fehlersuche fuer
 // den Papiervorschub) - analog zu den bestehenden Sensor-Testmodus-Zeilen,
@@ -3262,7 +3290,7 @@ static inline uint32_t paperStepPeriodUsForSpeed(float mmPerS)
 static void paperTestLog(const char *msg)
 {
     if (!testMode) return;
-    emitLine(msg);
+    emitTestLine(msg);
 }
 
 static inline void paperEnable(bool en)
@@ -6359,6 +6387,7 @@ static bool handleSet(const String &raw)
         // Bewusst NICHT persistiert (kein saveVal) - siehe Testmodus-
         // Hinweis bei testMode oben: nach Reboot immer wieder aus.
         testMode = (v == 1);
+        testViaLink = testMode && cmdFromLink;   // Rev 4.31.0, siehe emitTestLine()
         if (testMode) levelMode = false;   // schliessen sich aus
         resetShotState();
         noInterrupts();
@@ -8163,7 +8192,7 @@ void loop()
                 int64_t deltaUs = (int64_t)fireUs[i] - (int64_t)testSeriesStartUs;
                 snprintf(buf, sizeof(buf), "%-20s +%.3f ms", TEST_SENSOR_NAMES[i],
                           (double)deltaUs / 1000.0);
-                emitLine(buf);
+                emitTestLine(buf);
             }
         }
 
@@ -8172,7 +8201,7 @@ void loop()
             testLastActivityUs = nowUs;
             testSeparatorShown = false;
         } else if (!testSeparatorShown && nowUs - testLastActivityUs >= TEST_IDLE_US) {
-            emitLine("----------");
+            emitTestLine("----------");
             testSeparatorShown = true;
             testSeriesActive   = false;
         }

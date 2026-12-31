@@ -7,7 +7,7 @@ kann. Beschreibt den **Ist-Zustand**, keine geplanten Erweiterungen (dafür sieh
 `docs/remote-interaktion-konzept.md` im selben Repo).
 
 - Firmware-Datei: `src/schiessstand_firmware.ino`
-- Firmware-Version zum Zeitpunkt dieser Doku: **4.30.0**
+- Firmware-Version zum Zeitpunkt dieser Doku: **4.31.0**
 - Bei Abweichungen zwischen diesem Dokument und dem Quellcode gilt der
   Quellcode als maßgeblich.
 - Rev 4.9.0 hat die erste Umsetzungsstufe aus
@@ -143,6 +143,10 @@ kann. Beschreibt den **Ist-Zustand**, keine geplanten Erweiterungen (dafür sieh
   mit) und `ACTION SERVO=<0-180>` (5.5), `SET
   SERVOLP`/`SET SERVOLG` (5.2, Default 30°/150°). `status` trägt
   `discipline` und `servo_deg`, `config` `servo_lp_deg` und `servo_lg_deg`.
+
+- Rev 4.31.0: **Testmodus über den ETH2Serial-Adapter**: die Klartextzeilen
+  des Testmodus gehen zusätzlich als `{"type":"test","msg":"..."}` auf den
+  Adapter. Siehe 8.
 
 - Rev 4.30.0: **TCP-Server-Modus für WLAN**: `SET TCPMODE=CLIENT|SERVER`
   (Default `CLIENT` = bisher) und `SET LISTENPORT` (Default 1000). Bei
@@ -1508,6 +1512,20 @@ verwerfen/gesondert behandeln) oder diesen Befehl aus der Ferne gar nicht
 erst zulassen. Zusätzlich loggen auch Papiervorschub-Zustandswechsel im
 Testmodus Klartextzeilen (`PAPER STEP(GPIO21) Impuls #100` usw.). Der Modus
 ist **nicht NVS-persistent** - ein Reboot beendet ihn zuverlässig.
+
+**Adapter-UART (ETH2Serial, seit Rev 4.31.0):** Dort gehen nur
+JSON-Telegramme raus. Jede Testmodus-Zeile kommt deshalb zusätzlich als
+JSON-Telegramm, signiert wie alle Telegramme auf dem Adapter (`LINKAUTH`):
+
+```
+{"type":"test","msg":"AIR2 links-oben       +0.930 ms"}
+{"type":"test","msg":"----------"}
+```
+
+Bei `TRANSPORTMODE=HYBRID`/`SERIAL` immer, bei `WLAN` dann, wenn `SET
+TESTMODE=1` über den Adapter kam. `SET TESTMODE=1` funktioniert über den
+Adapter wie jeder andere Befehl (bei `LINKAUTH=1` signiert). Die
+Einstellhilfe `LEVELMODE` bleibt reine USB-Ausgabe.
 
 ## 9. Praktische Hinweise für die Stand-PC-Implementierung
 

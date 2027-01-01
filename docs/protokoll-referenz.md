@@ -7,7 +7,7 @@ kann. Beschreibt den **Ist-Zustand**, keine geplanten Erweiterungen (dafür sieh
 `docs/remote-interaktion-konzept.md` im selben Repo).
 
 - Firmware-Datei: `src/schiessstand_firmware.ino`
-- Firmware-Version zum Zeitpunkt dieser Doku: **4.31.0**
+- Firmware-Version zum Zeitpunkt dieser Doku: **4.32.0**
 - Bei Abweichungen zwischen diesem Dokument und dem Quellcode gilt der
   Quellcode als maßgeblich.
 - Rev 4.9.0 hat die erste Umsetzungsstufe aus
@@ -143,6 +143,12 @@ kann. Beschreibt den **Ist-Zustand**, keine geplanten Erweiterungen (dafür sieh
   mit) und `ACTION SERVO=<0-180>` (5.5), `SET
   SERVOLP`/`SET SERVOLG` (5.2, Default 30°/150°). `status` trägt
   `discipline` und `servo_deg`, `config` `servo_lp_deg` und `servo_lg_deg`.
+
+- Rev 4.32.0: **Überfahren beim Wechsel auf LG**: `SET LGOVERSHOOT=<0-10>`
+  (Grad, Default 0 = aus). Der Servo fährt zuerst `SERVOLG` + `LGOVERSHOOT`
+  an und 2 s später zurück auf `SERVOLG`, direkt vor dem `LGFEED`-Vorschub.
+  Neue Default-Winkel: `SERVOLP` 50 (vorher 45), `SERVOLG` 125 (vorher
+  133). `config` trägt `lg_overshoot_deg`.
 
 - Rev 4.31.0: **Testmodus über den ETH2Serial-Adapter**: die Klartextzeilen
   des Testmodus gehen zusätzlich als `{"type":"test","msg":"..."}` auf den
@@ -463,7 +469,7 @@ Gesendet: auf `SHOW`-Befehl, und automatisch am Ende von `CAL START`
  "test_cooldown_ms":3000,"offset_x_um":0,"offset_y_um":0,
  "temp_set_c":20.0,"dht":1,"raw_log":0,"zones":0,"z_hole_um":0,
  "paper_feed_mm":50.00,"paper_speed_mmps":5.00,"paper_auto":1,
- "paper_trigger":"piezo","paper_dir_invert":1,"paper_jog_speed_mmps":75.00,"servo_lp_deg":45,"servo_lg_deg":133,"front":0,"lg_feed_mm":5.00}
+ "paper_trigger":"piezo","paper_dir_invert":1,"paper_jog_speed_mmps":75.00,"servo_lp_deg":50,"servo_lg_deg":125,"front":0,"lg_feed_mm":5.00,"lg_overshoot_deg":0}
 ```
 
 Feldbedeutung deckungsgleich mit den `SET`-Parametern in Abschnitt 5 (gleicher
@@ -872,8 +878,9 @@ Werte case-sensitiv.
 | `PAPERTRIGGER` | `ANY`\|`PIEZO`\|`CLEAN` | `PIEZO` | – | wann automatisch vorgeschoben wird |
 | `PAPERDIR` | 0\|1 | 0 | – | Vorschub-Drehrichtung invertieren |
 | `PAPERJOGSPEED` | 1.0-100.0 (mm/s) | 75.0 | – | Geschwindigkeit manueller Dauerbetrieb (Kippschalter) |
-| `SERVOLP` | 0-180 (Grad) | 45 | – | **seit Rev 4.25.0**: Servo-Winkel der LP-Stellung des Scheibenwechslers. Steht der Wechsler gerade auf LP, fährt der Servo sofort nach (zum Einstellen) |
-| `SERVOLG` | 0-180 (Grad) | 133 | – | **seit Rev 4.25.0**: dto. LG-Stellung |
+| `SERVOLP` | 0-180 (Grad) | 50 | – | **seit Rev 4.25.0**: Servo-Winkel der LP-Stellung des Scheibenwechslers. Steht der Wechsler gerade auf LP, fährt der Servo sofort nach (zum Einstellen) |
+| `SERVOLG` | 0-180 (Grad) | 125 | – | **seit Rev 4.25.0**: dto. LG-Stellung |
+| `LGOVERSHOOT` | 0-10 (Grad) | 0 | – | **seit Rev 4.32.0**: beim Wechsel auf LG (`ACTION DISCIPLINE=LG`, nur bei echtem Wechsel) zuerst `SERVOLG` + `LGOVERSHOOT` anfahren, nach 2 s zurück auf `SERVOLG`, direkt vor dem `LGFEED`-Vorschub. Gleicht Spiel in der Mechanik aus. 0 = aus |
 | `LGFEED` | 0.0-50.0 (mm) | 5.0 | – | **seit Rev 4.29.1**: Vorschub 2 s nach dem Umschalten auf LG (`ACTION DISCIPLINE=LG`), nur bei `PAPERAUTO=1`. 0 = kein Vorschub |
 | `CALSHOTS` | 3-20 | 10 | – | Anzahl Kalibrier-Schüsse für `CAL START` |
 | `DIST0`..`DIST5` | -10000..10000 (0.001 mm) | 0 | – | **seit Rev 4.20.0** (ersetzt `OFS0..OFS5`): Entfernungskorrektur je Mikrofon entlang seiner Linie zum Scheibenmittelpunkt, positiv = weiter weg (normalerweise durch `CAL START` gesetzt). Nahe der Scheibenmitte entspricht 1 mm etwa 2,9 µs Laufzeit. `OFS<i>` antwortet mit `error` |
@@ -939,7 +946,7 @@ Konfiguration zu ändern.
 | `ACTION LIGHT=ON` | schaltet die Standbeleuchtung (GPIO22) sofort fest an, **pausiert** die automatische Verbindungsanzeige (3.8) komplett | `{"type":"ok","action":"light","state":"on"}` |
 | `ACTION LIGHT=OFF` | wie `ON`, aber fest aus | `{"type":"ok","action":"light","state":"off"}` |
 | `ACTION LIGHT=AUTO` | gibt die Kontrolle zurück an die automatische Verbindungsanzeige | `{"type":"ok","action":"light","state":"auto"}` |
-| `ACTION DISCIPLINE=LP` / `=LG` | **seit Rev 4.25.0**: Umschalten der Disziplin. Fährt den Scheibenwechsler in die LP- bzw. LG-Stellung (`SET SERVOLP`/`SERVOLG`) und setzt den Lochradius der Vorsatzscheibe `ZHOLE` passend (LP 29750, LG 15250) - der Host braucht dafür nur diesen einen Befehl, ein anschließendes `SET ZHOLE` überschreibt den Wert. Stellung und `ZHOLE` werden gespeichert, die Stellung wird nach einem Neustart wieder angefahren. Servo an GPIO2, 50 Hz, 500-2500 µs für 0-180°; steigender Winkel = gegen den Uhrzeigersinn, LP (nach rechts gedreht) hat daher den kleineren Winkel. Das Signal liegt dauerhaft an, der Servo hält die Stellung aktiv. **Seit Rev 4.29.0:** nach einem echten Wechsel auf LG (vorher LP oder manuell) und bei `PAPERAUTO=1` folgt 2 s später ein Vorschub von `LGFEED` mm (Default 5, seit Rev 4.29.1 einstellbar; Antwort dann mit `feed_mm`/`feed_delay_ms`). Ein `ACTION TARGETCHANGE` in diesen 2 s wird vorgemerkt (`"state":"queued"`) und läuft direkt nach dem 5-mm-Vorschub; der Host kann ihn also gleich nach `DISCIPLINE` schicken. Zurück auf LP oder manuelles Einfädeln verwirft den ausstehenden Vorschub | `{"type":"ok","action":"discipline","state":"lp","servo_deg":45,"z_hole_um":29750}`, bei LG z. B. `{"type":"ok","action":"discipline","state":"lg","servo_deg":133,"z_hole_um":15250,"feed_mm":5.0,"feed_delay_ms":2000}` |
+| `ACTION DISCIPLINE=LP` / `=LG` | **seit Rev 4.25.0**: Umschalten der Disziplin. Fährt den Scheibenwechsler in die LP- bzw. LG-Stellung (`SET SERVOLP`/`SERVOLG`) und setzt den Lochradius der Vorsatzscheibe `ZHOLE` passend (LP 29750, LG 15250) - der Host braucht dafür nur diesen einen Befehl, ein anschließendes `SET ZHOLE` überschreibt den Wert. Stellung und `ZHOLE` werden gespeichert, die Stellung wird nach einem Neustart wieder angefahren. Servo an GPIO2, 50 Hz, 500-2500 µs für 0-180°; steigender Winkel = gegen den Uhrzeigersinn, LP (nach rechts gedreht) hat daher den kleineren Winkel. Das Signal liegt dauerhaft an, der Servo hält die Stellung aktiv. **Seit Rev 4.29.0:** nach einem echten Wechsel auf LG (vorher LP oder manuell) und bei `PAPERAUTO=1` folgt 2 s später ein Vorschub von `LGFEED` mm (Default 5, seit Rev 4.29.1 einstellbar; Antwort dann mit `feed_mm`/`feed_delay_ms`). Ein `ACTION TARGETCHANGE` in diesen 2 s wird vorgemerkt (`"state":"queued"`) und läuft direkt nach dem 5-mm-Vorschub; der Host kann ihn also gleich nach `DISCIPLINE` schicken. Zurück auf LP oder manuelles Einfädeln verwirft den ausstehenden Vorschub. **Seit Rev 4.32.0:** bei `LGOVERSHOOT` > 0 fährt der Servo zuerst um diese Gradzahl weiter und nach den 2 s direkt vor dem Vorschub zurück auf `SERVOLG` | `{"type":"ok","action":"discipline","state":"lp","servo_deg":50,"z_hole_um":29750}`, bei LG z. B. `{"type":"ok","action":"discipline","state":"lg","servo_deg":125,"z_hole_um":15250,"feed_mm":5.0,"feed_delay_ms":2000}`, mit `LGOVERSHOOT=5` `..."servo_deg":130,"z_hole_um":15250,"feed_mm":5.0,"overshoot_deg":5,"feed_delay_ms":2000}` |
 | `ACTION SERVO=<0-180>` | **seit Rev 4.25.0**: fährt einen beliebigen Winkel an, zum Ermitteln der Winkel für `SERVOLP`/`SERVOLG`. Wird nicht gespeichert, `discipline` steht danach auf `"manual"` | `{"type":"ok","action":"servo","servo_deg":90}` |
 | `ACTION TARGETCHANGE` | Scheibenwechsel/Papiervorschub (neue Scheibe, Probe → Wertung) um `PAPERFEED` mm: kein `shot`-Telegramm, kein Zähler-Inkrement, kein Abschluss-Telegramm (siehe 7.5). **Seit Rev 4.22.0:** bei `PAPERAUTO=0` kein Vorschub; läuft gerade ein Vorschub, wird der Scheibenwechsel vorgemerkt und direkt danach ausgeführt (höchstens einer, manuelles Einfädeln verwirft ihn) | `{"type":"ok","action":"targetchange","state":"started"}`, `..."state":"queued"}`, `..."state":"skipped","reason":"paperauto"}` oder (nur während des manuellen Einfädelns) `{"type":"error","msg":"paper feed busy"}` |
 

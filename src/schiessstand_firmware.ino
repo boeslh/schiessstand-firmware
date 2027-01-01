@@ -1,6 +1,15 @@
 /*
  * ============================================================================
  *  Elektronischer Schießstand – ESP32 Firmware
+ *  Rev 4.32.0 – Ueberfahren beim Wechsel auf LG: SET LGOVERSHOOT=<0-10> Grad
+ *              (Default 0 = aus, NVS "lg_oversh"). Bei einem echten Wechsel
+ *              auf LG faehrt der Servo zuerst SERVOLG + LGOVERSHOOT an und
+ *              nach DISC_LG_FEED_DELAY_MS (2 s) zurueck auf SERVOLG, direkt
+ *              vor dem LGFEED-Vorschub. Gleicht Spiel in der Mechanik aus.
+ *              Ein TARGETCHANGE in dieser Zeit wird vorgemerkt. config traegt
+ *              "lg_overshoot_deg".
+ *              Neue Default-Winkel wegen Fertigungstoleranzen: SERVOLP 50
+ *              (vorher 45), SERVOLG 125 (vorher 133).
  *  Rev 4.31.0 – Testmodus-Ausgaben auch ueber den Adapter-UART (ETH2Serial):
  *              jede Klartextzeile des Testmodus (Sensoren, Trennlinie,
  *              PAPER-Zeilen) geht zusaetzlich als JSON-Telegramm
@@ -1319,7 +1328,7 @@
 // Konstanten & Werks-Defaults (greifen nur bei leerem NVS)
 // ---------------------------------------------------------------------------
 
-#define FW_VERSION   "4.31.0"
+#define FW_VERSION   "4.32.0"
 
 // Rev 4.26.0: erwarteter Bereich fuer SET PORT - ausserhalb nur Warnhinweis
 #define PORT_WARN_MIN  9200
@@ -1331,6 +1340,7 @@
 // Rev 4.29.1: Vorschub nach dem Umschalten auf LG (SET LGFEED, ACTION DISCIPLINE)
 #define DISC_LG_FEED_MM_DEFAULT  5.0f
 #define DISC_LG_FEED_MM_MAX      50.0f
+#define LG_OVERSHOOT_MAX         10      // Rev 4.32.0, SET LGOVERSHOOT
 
 // Rev 4.27.0: Typen fuer die SET-Key-Tabelle (SHOWSET/RESET <NAME>, siehe
 // SET_KEYS weiter unten) - hier oben, da Arduino Funktionsprototypen vor
@@ -1635,6 +1645,8 @@ struct DeviceConfig {
     bool     walkCal;       // CAL START bestimmt walkK mit (SET WALKCAL, Default 0)
     uint32_t walkMaxUs;     // Groesste plausible Pulsbreite in us (SET WALKMAX,
                             // Default 150) - siehe edgeWidthNs()
+    uint8_t  lgOvershootDeg; // Rev 4.32.0: Ueberfahren beim Wechsel auf LG
+                            // in Grad (SET LGOVERSHOOT, 0-10, Default 0 = aus)
     float    lgFeedMm;      // Vorschub nach dem Umschalten auf LG in mm
                             // (SET LGFEED, 0.0-50.0, Default 5.0, 0 = aus)
                             // - Rev 4.29.1
@@ -1703,8 +1715,8 @@ struct DeviceConfig {
                             // Testmode-Messungen rueckwaerts lief; seit Rev
                             // 4.26.0 wieder 0 (aktuelle Verdrahtung).
     uint8_t  servoLpDeg;   // Scheibenwechsler: Servo-Winkel fuer Luftpistole
-                            // (SET SERVOLP, 0-180, Default 45) - Rev 4.25.0
-    uint8_t  servoLgDeg;   // dto. Luftgewehr (SET SERVOLG, Default 133)
+                            // (SET SERVOLP, 0-180, Default 50) - Rev 4.25.0
+    uint8_t  servoLgDeg;   // dto. Luftgewehr (SET SERVOLG, Default 125)
     float    paperJogSpeedMmS; // Geschwindigkeit fuer den manuellen Dauer-
                             // betrieb (Einfaedeln) in mm/s (SET
                             // PAPERJOGSPEED, PAPER_JOG_SPEED_MIN_MMPS-
@@ -1822,10 +1834,12 @@ static void loadConfig()
     cfg.paperTrigger  = prefs.getUChar("paper_trig", PAPER_TRIG_PIEZO);
     cfg.paperDirInvert = prefs.getBool("paper_dir", false);    // Default seit Rev 4.26.0 (vorher 1)
     cfg.paperJogSpeedMmS = prefs.getFloat("paper_jog", 75.0f);
-    cfg.servoLpDeg = prefs.getUChar("servo_lp", 45);     // Default seit Rev 4.26.0 (vorher 30)
-    cfg.servoLgDeg = prefs.getUChar("servo_lg", 133);    // Default seit Rev 4.26.0 (vorher 150)
-    if (cfg.servoLpDeg > 180) cfg.servoLpDeg = 45;
-    if (cfg.servoLgDeg > 180) cfg.servoLgDeg = 133;
+    cfg.servoLpDeg = prefs.getUChar("servo_lp", 50);     // Default seit Rev 4.32.0 (vorher 45)
+    cfg.servoLgDeg = prefs.getUChar("servo_lg", 125);    // Default seit Rev 4.32.0 (vorher 133)
+    if (cfg.servoLpDeg > 180) cfg.servoLpDeg = 50;
+    if (cfg.servoLgDeg > 180) cfg.servoLgDeg = 125;
+    cfg.lgOvershootDeg = prefs.getUChar("lg_oversh", 0);   // Rev 4.32.0
+    if (cfg.lgOvershootDeg > LG_OVERSHOOT_MAX) cfg.lgOvershootDeg = 0;
     // Netzwerk-Defaults seit Rev 4.26.0 (vorher DHCP, IP/GW leer)
     cfg.staticIP   = prefs.getBool("static_ip", true);
     cfg.ip         = prefs.getString("ip", "192.168.9.21");
@@ -3119,7 +3133,7 @@ static void sendShowConfig()
           "\"paper_feed_mm\":%.2f,\"paper_speed_mmps\":%.2f,\"paper_auto\":%d,"
           "\"paper_trigger\":\"%s\",\"paper_dir_invert\":%d,"
           "\"paper_jog_speed_mmps\":%.2f,\"servo_lp_deg\":%u,\"servo_lg_deg\":%u,"
-          "\"front\":%d,\"lg_feed_mm\":%.2f}\n",
+          "\"front\":%d,\"lg_feed_mm\":%.2f,\"lg_overshoot_deg\":%u}\n",
           deviceMac, cfg.lane,
           cfg.debounceMs, cfg.rejectLockoutMs, cfg.sendRejects ? 1 : 0,
           cfg.windowMs, cfg.debug,
@@ -3145,7 +3159,7 @@ static void sendShowConfig()
               : (cfg.paperTrigger == PAPER_TRIG_CLEAN ? "clean" : "piezo"),
           cfg.paperDirInvert ? 1 : 0,
           cfg.paperJogSpeedMmS, (unsigned)cfg.servoLpDeg, (unsigned)cfg.servoLgDeg,
-          cfg.frontEnabled ? 1 : 0, cfg.lgFeedMm);
+          cfg.frontEnabled ? 1 : 0, cfg.lgFeedMm, (unsigned)cfg.lgOvershootDeg);
     (void)n;
     emitLine(line);
 }
@@ -3355,6 +3369,7 @@ static inline void paperStepRise(uint32_t periodUs)
 // Rev 4.29.0: Vorschub nach dem Umschalten auf LG (siehe ACTION DISCIPLINE)
 #define DISC_LG_FEED_DELAY_MS  2000
 static bool     discFeedPending = false;   // Vorschub nach LG-Wechsel steht aus
+static bool     discReturnPending = false; // Rev 4.32.0: Rueckfahrt nach LGOVERSHOOT steht aus
 static uint32_t discFeedDueMs   = 0;       // millis(), ab wann er laufen darf
 
 static void startPaperFeedMm(float mm)
@@ -3452,6 +3467,13 @@ static void servicePaperStepper()
         discFeedPending = false;
     }
 
+    // Rev 4.32.0: nach der Wartezeit vom ueberfahrenen Winkel zurueck auf
+    // SERVOLG - direkt vor dem LGFEED-Vorschub (gleicher Zeitpunkt)
+    if (discReturnPending && (int32_t)(millis() - discFeedDueMs) >= 0) {
+        discReturnPending = false;
+        if (discipline == DISC_LG) servoWriteDeg(cfg.servoLgDeg);
+    }
+
     // Rev 4.29.0: Vorschub nach dem Umschalten auf LG, sobald die Wartezeit
     // um ist und kein anderer Vorschub laeuft. Ein in der Wartezeit
     // vorgemerkter Scheibenwechsel laeuft erst danach (siehe unten).
@@ -3464,7 +3486,7 @@ static void servicePaperStepper()
     // Vorgemerkter Scheibenwechsel (ACTION TARGETCHANGE): starten, sobald der
     // vorherige Vorschub fertig ist. PAPERAUTO wird erneut geprueft, falls es
     // in der Zwischenzeit abgeschaltet wurde.
-    if (paperFeedQueued && paperMode == PAPER_IDLE && !discFeedPending) {
+    if (paperFeedQueued && paperMode == PAPER_IDLE && !discFeedPending && !discReturnPending) {
         paperFeedQueued = false;
         if (cfg.paperAuto) startPaperFeed();
     }
@@ -5785,8 +5807,10 @@ static void sendHelp()
         "#                            Vorschub, folgt er direkt danach (state queued)",
         "#",
         "# === Scheibenwechsler LP/LG (Servo) ===",
-        "#   SET SERVOLP=<0-180>      Servo-Winkel der LP-Stellung (Default 45)",
-        "#   SET SERVOLG=<0-180>      Servo-Winkel der LG-Stellung (Default 133)",
+        "#   SET SERVOLP=<0-180>      Servo-Winkel der LP-Stellung (Default 50)",
+        "#   SET SERVOLG=<0-180>      Servo-Winkel der LG-Stellung (Default 125)",
+        "#   SET LGOVERSHOOT=<0-10>   Beim Wechsel auf LG zuerst um so viele Grad",
+        "#                            weiter fahren, nach 2 s zurueck (Default 0 = aus)",
         "#   SET LGFEED=<0.0-50.0>    Vorschub in mm 2 s nach dem Umschalten auf LG",
         "#                            (Default 5.0, 0 = kein Vorschub)",
         "#                            ist die Stellung aktiv, faehrt der Servo sofort nach",
@@ -5924,6 +5948,7 @@ static const SetKey SET_KEYS[] = {
     { "SERVOLP",       "servo_lp",    NT_U8,        0 },
     { "SERVOLG",       "servo_lg",    NT_U8,        0 },
     { "LGFEED",        "lg_feed",     NT_FLOAT,     0 },
+    { "LGOVERSHOOT",   "lg_oversh",   NT_U8,        0 },
 };
 #define SET_KEY_COUNT (sizeof(SET_KEYS) / sizeof(SET_KEYS[0]))
 
@@ -6564,6 +6589,16 @@ static bool handleSet(const String &raw)
         cfg.paperSpeedMmS = v;
         saveVal<float>("paper_mmps", cfg.paperSpeedMmS);
         emitf("{\"type\":\"ok\",\"set\":\"paperspeed\",\"value\":%.2f}\n", cfg.paperSpeedMmS);
+    } else if (key == "LGOVERSHOOT") {
+        // Rev 4.32.0: Ueberfahren beim Wechsel auf LG, 0 = aus
+        long v = val.toInt();
+        if (v < 0 || v > LG_OVERSHOOT_MAX) {
+            emitf("{\"type\":\"error\",\"msg\":\"lgovershoot 0-%d\"}\n", LG_OVERSHOOT_MAX);
+            return true;
+        }
+        cfg.lgOvershootDeg = (uint8_t)v;
+        saveVal<uint8_t>("lg_oversh", cfg.lgOvershootDeg);
+        emitf("{\"type\":\"ok\",\"set\":\"lgovershoot\",\"value\":%u}\n", (unsigned)cfg.lgOvershootDeg);
     } else if (key == "LGFEED") {
         // Rev 4.29.1: Vorschub nach dem Umschalten auf LG, 0 = aus
         float v = val.toFloat();
@@ -6751,21 +6786,42 @@ static void handleActionCommand(const String &upperRest)
         // Rev 4.29.0: nach einem echten Wechsel auf LG verzoegerter Vorschub
         // (SET LGFEED, DISC_LG_FEED_DELAY_MS), zurueck auf LP verwirft ihn
         bool feedPlanned = false;
-        if (discipline == DISC_LG && prevDisc != DISC_LG && cfg.paperAuto && cfg.lgFeedMm > 0.0f) {
+        uint8_t oversh = 0;
+        const bool toLg = (discipline == DISC_LG && prevDisc != DISC_LG);
+        if (toLg) discFeedDueMs = millis() + DISC_LG_FEED_DELAY_MS;
+        if (toLg && cfg.paperAuto && cfg.lgFeedMm > 0.0f) {
             discFeedPending = true;
-            discFeedDueMs   = millis() + DISC_LG_FEED_DELAY_MS;
             feedPlanned     = true;
         } else if (discipline == DISC_LP) {
             discFeedPending = false;
+        }
+        // Rev 4.32.0: ueberfahren, Rueckfahrt nach der Wartezeit (siehe
+        // servicePaperStepper()). LG hat den groesseren Winkel.
+        if (toLg && cfg.lgOvershootDeg > 0) {
+            const unsigned tgt = (unsigned)cfg.servoLgDeg + cfg.lgOvershootDeg;
+            servoWriteDeg(tgt > 180 ? 180 : (uint8_t)tgt);
+            oversh = servoDeg - cfg.servoLgDeg;
+            discReturnPending = (oversh > 0);
+        } else if (discipline == DISC_LP) {
+            discReturnPending = false;
         }
         // Lochradius der Vorsatzscheibe mitsetzen (ein spaeteres SET ZHOLE
         // kann ihn weiterhin ueberschreiben)
         cfg.zHoleUm = discipline == DISC_LG ? ZHOLE_LG_UM : ZHOLE_LP_UM;
         saveVal<uint32_t>("z_hole", cfg.zHoleUm);
-        char feedBuf[48] = "";
+        char feedBuf[96] = "";
+        size_t fo = 0;
         if (feedPlanned) {
-            snprintf(feedBuf, sizeof(feedBuf), ",\"feed_mm\":%.1f,\"feed_delay_ms\":%d",
-                     cfg.lgFeedMm, DISC_LG_FEED_DELAY_MS);
+            fo += snprintf(feedBuf + fo, sizeof(feedBuf) - fo, ",\"feed_mm\":%.1f",
+                           cfg.lgFeedMm);
+        }
+        if (oversh > 0) {
+            fo += snprintf(feedBuf + fo, sizeof(feedBuf) - fo, ",\"overshoot_deg\":%u",
+                           (unsigned)oversh);
+        }
+        if (feedPlanned || oversh > 0) {
+            snprintf(feedBuf + fo, sizeof(feedBuf) - fo, ",\"feed_delay_ms\":%d",
+                     DISC_LG_FEED_DELAY_MS);
         }
         emitf("{\"type\":\"ok\",\"action\":\"discipline\",\"state\":\"%s\",\"servo_deg\":%u,"
               "\"z_hole_um\":%lu%s}\n",
@@ -6782,6 +6838,7 @@ static void handleActionCommand(const String &upperRest)
             return;
         }
         discipline = DISC_MANUAL;
+        discReturnPending = false;   // Rev 4.32.0
         servoWriteDeg((uint8_t)deg);
         emitf("{\"type\":\"ok\",\"action\":\"servo\",\"servo_deg\":%u}\n", (unsigned)servoDeg);
         return;
@@ -6803,7 +6860,7 @@ static void handleActionCommand(const String &upperRest)
             emitLine("{\"type\":\"error\",\"msg\":\"paper feed busy\"}\n");
             return;
         }
-        if (paperMode != PAPER_IDLE || paperFeedQueued || discFeedPending) {
+        if (paperMode != PAPER_IDLE || paperFeedQueued || discFeedPending || discReturnPending) {
             paperFeedQueued = true;
             emitLine("{\"type\":\"ok\",\"action\":\"targetchange\",\"state\":\"queued\"}\n");
             return;
